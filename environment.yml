@@ -1,18 +1,20 @@
 name: baby_agi
 channels:
   - conda-forge
+variables:
+  PYTHONUTF8: '1'
 dependencies:
-  - python=3.12
+  - python=3.14
   - pip
   - pip:
     - mss
     - pillow
     - mlx
-    - mlx-lm
     - mlx-vlm
     - torch
     - torchvision
     - pyautogui
     - ocrmac
-    - chromadb
+    - chromadb>=1.5.5
     - sentence-transformers
+    - huggingface-hub

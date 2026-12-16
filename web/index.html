@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Baby · 대화와 기록</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+  <script defer src="/models.js"></script>
+  <script defer src="/activity.js"></script>
+  <script defer src="/experiment.js"></script>
+  <script defer src="/records.js"></script>
+  <script defer src="/storage.js"></script>
+</head>
+<body>
+  <header><div class="bar">
+    <div class="brand"><img src="/logo.svg" alt="">Baby</div>
+    <span id="phase" class="badge" role="status">연결 중</span>
+    <button id="inspect" aria-expanded="false" aria-controls="side">상태와 기록</button>
+    <button id="quit" class="plain" title="Baby와 로컬 앱을 종료합니다">종료</button>
+  </div></header>
+  <div id="warning" role="alert" hidden></div>
+  <details id="unsent" hidden><summary>처리하지 못한 메시지</summary><div></div></details>
+  <main>
+    <section class="chat panel" aria-label="대화">
+      <div class="chatHead"><h1>대화</h1><button id="modelBadge" class="link" aria-controls="status" title="추론 모델과 전환 조건 보기" hidden></button></div>
+      <div id="intro">
+        <img src="/logo.svg" alt="">
+        <h2 id="welcome">Baby와 대화해 보세요</h2>
+        <p id="hint">이 컴퓨터에 저장된 기억이 있으면 불러와요.</p>
+        <div id="setup" hidden>
+          <label><input type="checkbox" id="observe"> 시작할 때 화면 관찰 켜기</label>
+          <p>마우스 포인터가 있는 화면을 캡처해요.<br>화면에 보이는 내용이 기억에 남을 수 있어요.</p>
+          <details id="savedConditions" hidden>
+            <summary></summary><p></p>
+          </details>
+          <details id="recentExperiment" hidden>
+            <summary></summary>
+            <p>교정한 말을 다시 읽지 않아도 맞힐까요? 선택한 문답은 지우지 않고 첫 질문의 최근 대화에서만 빼요. 사건 기억·수첩·직전 판단에는 같은 단서가 남을 수 있어요.</p>
+            <label><input id="omitAll" type="checkbox">전체 선택</label>
+            <div id="recentTurns"></div>
+          </details>
+          <p id="screenHint" hidden>화면에 남은 답을 읽을 수 있어요. 비교할 때는 화면 관찰을 꺼 주세요.</p>
+          <p id="remote" hidden></p>
+          <button id="start" class="primary">Baby 시작하기</button>
+        </div>
+      </div>
+      <div id="empty" hidden><img src="/logo.svg" alt=""><h2>첫 메시지를 보내 보세요</h2></div>
+      <div id="thread" role="log" aria-label="대화 내용" tabindex="0" hidden></div>
+      <div id="composer" hidden>
+        <button id="latest" hidden>최신 메시지 ↓</button>
+        <div class="line progress">
+          <div role="status"><span id="activity"></span><span id="queued"></span></div>
+          <button id="liveTrace" class="link" hidden>활동 보기 ›</button>
+          <button id="cancel" hidden>작업 중단</button>
+        </div>
+        <form id="chatForm">
+          <textarea id="message" rows="1" aria-label="메시지" placeholder="Baby에게 메시지를 보내세요"></textarea>
+          <button id="send" class="primary" type="submit">보내기</button>
+        </form>
+        <div class="foot"><small>Enter로 보내기 · Shift + Enter로 줄 바꾸기</small>
+          <button id="help" class="link">명령어</button></div>
+      </div>
+    </section>
+    <aside id="side" class="panel" aria-label="상태와 기록">
+      <nav aria-label="살펴보기">
+        <button data-view="status" aria-pressed="true">상태</button>
+        <button data-view="memory" aria-pressed="false">기억</button>
+        <button data-view="trace" aria-pressed="false">활동 기록</button>
+        <button data-view="experiment" aria-pressed="false">실험</button>
+      </nav>
+      <section id="status" class="view">
+        <div class="line"><h2 id="stateTitle">마지막 상태</h2><small id="stamp"></small></div>
+        <div id="noState">
+          <p>Baby를 시작하면 여기에 수면 상태와 피로, 각성 정도가 표시돼요. 화면 관찰은 대화 중에도 켜고 끌 수 있어요.</p>
+        </div>
+        <details id="modelPanel" hidden>
+          <summary><span>추론 모델 선택<small id="modelSummary"></small></span></summary>
+          <label class="select">화면 관찰<select id="modelSlot" title="화면 관찰을 켜거나 끄지 않고 각 경우에 쓸 모델을 정해요.">
+            <option value="on">켤 때</option><option value="off">끌 때</option>
+          </select></label>
+          <label class="select">모델<select id="modelChoice" aria-describedby="modelMeta modelHint"></select></label>
+          <small id="modelMeta"></small>
+          <p id="modelHint" role="status"></p>
+          <div class="modelActions">
+            <button id="reloadModels" title="설치된 모델 목록만 새로 불러와요.">목록 다시 확인</button>
+            <button id="applyModel" class="primary">적용</button>
+          </div>
+          <div class="modelActions">
+            <button id="prepareModel" hidden>추론 모델 준비</button>
+            <button id="refreshModel" title="외부에서 설치한 모델도 자동 선택에 반영해요." hidden>설치 확인 후 적용</button>
+          </div>
+        </details>
+        <p id="modelInfo" tabindex="-1" hidden></p>
+        <p id="modelInstallNote" role="status" hidden></p>
+        <div id="stateBody" hidden>
+          <div class="control"><span class="symbol moon" aria-hidden="true">☾</span><div>수면<strong id="sleep"></strong><small id="speedNote"></small></div><button id="sleepBtn"></button></div>
+          <div class="control"><span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8m-4-3v3"/></svg></span><div>화면 관찰<strong id="eyes"></strong></div><button id="eyesBtn" aria-describedby="eyes"></button></div>
+          <p id="settingsWait" role="status" hidden></p>
+          <div class="line"><h3>몸 상태</h3><button id="trend">정서 변화 보기</button></div>
+          <div id="meters"></div>
+          <details><summary>몸과 정서 수치</summary><div id="scores"></div></details>
+          <h3>최근 기록</h3>
+          <details><summary>마지막 화면 요약</summary><small id="screenNote" hidden>마지막으로 저장한 내용이에요. 지금 화면과 다를 수 있어요.</small><div id="screen"></div></details>
+          <details><summary>마지막 대화와 속생각</summary><div id="thought"></div></details>
+          <details><summary>꿈과 자발적인 생각</summary><div id="dream"></div></details>
+          <details><summary>직전 판단과 도구 결과</summary><div id="experience"></div></details>
+        </div>
+      </section>
+      <section id="memory" class="view" hidden>
+        <div class="line"><h2>저장된 기억</h2><button id="refresh">새로고침</button></div>
+        <details id="storage"><summary>실험 상태 백업·복원</summary>
+          <p>Baby를 시작하기 전에 전체 상태를 ZIP으로 보관하거나 비교할 파트만 바꿀 수 있어요.</p>
+          <button id="backup">전체 ZIP 백업</button>
+          <fieldset id="storageFields"><legend>복원·초기화할 범위</legend>
+            <label>대상 <select id="scope"></select></label>
+            <p id="scopeHint"></p>
+            <label>백업 ZIP <input id="zip" type="file" accept=".zip"></label>
+            <div class="actions"><button id="restore">선택 범위 복원</button><button id="reset">선택 범위 초기화</button></div>
+          </fieldset>
+          <p id="storageResult" role="status"></p>
+        </details>
+        <details><summary>기억 다운로드</summary>
+          <p>현재 기억·사실 수첩·저장 상태와 마지막으로 기록한 실행의 추론·도구 기록을 함께 받아요. 복원 뒤에는 두 시점이 다를 수 있어요.</p>
+          <p>프로젝트의 <code>debug_dumps</code> 폴더에도 같은 파일이 남아요. <strong>공유 전에 도구로 읽은 일기·메모, 수첩·대화·모델 입력과 화면 내용을 확인해 주세요.</strong></p>
+          <button id="export">텍스트 파일 다운로드</button><p id="downloadStatus" role="status"></p>
+        </details>
+        <details id="cleanup"><summary>한자가 포함된 기억 삭제</summary>
+          <p>한자가 한 글자라도 들어 있으면 해당 기억 전체가 지워져요. 사실 수첩은 그대로 남아요. 필요한 원본은 먼저 보관해 주세요.</p>
+          <button id="preview">삭제 대상 확인</button>
+          <p id="cleanupResult" role="status"></p>
+          <div id="targets"></div>
+          <div id="removeBox" hidden>
+            <button id="remove">확인한 기억 삭제</button>
+          </div>
+        </details>
+        <label class="select">종류<select id="category">
+          <option value="hot">사건 기억(단기)</option><option value="cold">장기 보관 기억</option>
+          <option value="emotion">정서 기억</option><option value="facts">사실 수첩</option>
+          <option value="notes">자유 메모</option>
+        </select></label>
+        <p id="count" role="status"></p>
+        <div id="rows"></div>
+        <div id="pages" class="pages" hidden><button id="prev">이전</button><span id="page"></span><button id="next">다음</button></div>
+      </section>
+      <section id="experiment" class="view" hidden>
+        <h2>실험 설정</h2>
+        <p id="settingsIntro">Baby를 시작하면 지금 쓰는 값을 보고 바꿀 수 있어요.</p>
+        <form id="settingsForm" hidden novalidate>
+          <p>바꾼 값은 지금 하는 일이 끝나면 적용되고 다음 실행에도 이어져요. 기본값으로 돌려도 쌓인 기억은 남아요.</p>
+          <fieldset id="fields"></fieldset>
+          <div class="actions">
+            <button type="button" id="defaults" class="link">모두 기본값으로</button>
+            <button type="button" id="revert" class="link">적용값 다시 불러오기</button>
+          </div>
+          <div class="applyBar">
+            <span id="settingsNote" role="status"></span>
+            <button id="apply" class="primary" type="submit">변경 적용</button>
+          </div>
+        </form>
+        <details id="changeLog" hidden><summary>최근 변경 내역 · 최대 50회</summary><div id="changes"></div></details>
+      </section>
+      <section id="trace" class="view" tabindex="-1" hidden>
+        <h2>이번 실행의 활동 기록</h2>
+        <div id="liveStep" class="line" hidden>
+          <span id="stepTime"></span>
+          <button id="latestStep" class="link" hidden>최근 단계 ↓</button>
+          <button id="stopStep">작업 중단</button>
+        </div>
+        <p id="traceHint">추론이 한 번 끝날 때마다 Baby가 적은 속생각과 참고한 자료가 여기에 표시돼요.</p>
+        <div id="events"></div>
+      </section>
+    </aside>
+  </main>
+  <dialog id="modelDialog" aria-labelledby="modelTitle">
+    <h2 id="modelTitle">새 GGUF 파일 등록</h2>
+    <form id="modelForm">
+      <div id="modelImport">
+        <label for="modelFiles">대화용 GGUF 파일</label>
+        <input id="modelFiles" type="file" accept=".gguf" multiple required aria-describedby="fileHelp fileSize">
+        <small id="fileHelp">JSON으로 답할 수 있는 모델을 고르세요.<br>분할본은 <strong>한 종류의 모든 조각</strong>을 원래 이름 그대로 선택하세요. 예를 들어 Qwen2.5 32B Instruct의 q4_k_m은 5개예요.</small>
+        <p id="fileSize"></p>
+        <label for="modelAlias">등록 이름</label>
+        <div class="alias">baby-<input id="modelAlias" placeholder="qwen25-32b" pattern="[a-z0-9][a-z0-9._\-]{0,62}" maxlength="63" autocomplete="off" required aria-describedby="aliasHelp">:latest</div>
+        <small id="aliasHelp">영문 소문자나 숫자로 시작하고 마침표, 밑줄, 붙임표도 쓸 수 있어요.</small>
+      </div>
+      <p id="modelPolicy"></p>
+      <p id="modelProgress" role="status"></p>
+      <p id="modelError" role="alert"></p>
+      <div class="actions">
+        <button id="closeModel" type="button">취소</button>
+        <button id="useModel" class="primary">등록 후 적용</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="reader" aria-labelledby="readerTitle">
+    <div class="line"><h2 id="readerTitle"></h2><button id="closeReader" autofocus>닫기</button></div>
+    <div id="readerBody" tabindex="0"></div>
+  </dialog>
+  <dialog id="dialog" aria-labelledby="dialogTitle" aria-describedby="detail">
+    <h2 id="dialogTitle"></h2><p id="detail"></p>
+    <div id="deleteCheck" hidden>
+      <label for="confirmation">삭제하려면 ‘삭제’를 입력하세요.</label>
+      <input id="confirmation" autocomplete="off">
+    </div>
+    <div class="actions"><button id="back" autofocus>취소</button><button id="confirm" class="primary">확인</button></div>
+  </dialog>
+</body>
+</html>
