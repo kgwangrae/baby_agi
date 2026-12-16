@@ -162,19 +162,23 @@ $$RPE=\frac{1}{3}\sum_{e \in \{Joy, Sad, Ang\}}|Expected_e-Actual_e|$$
 
 ## 7. 실행 및 유지보수 명세
 
-이 프로젝트는 Apple Silicon 환경에서 최적화되었습니다.
+이 프로젝트는 Apple Silicon 환경에서 최적화되었습니다. Windows(NVIDIA GPU)용 초기 포팅도 제공합니다.
 
 ### ⚠️ 실행 전 읽어주세요
 
 1. **페르소나적 제약 (가족관계)**: 현재 아기에게는 엄마가 없습니다. 시스템 아키텍처 특성상 사용자를 엄격하게 '아빠'라는 호칭과 관계로 인식하고 상호작용하도록 프롬프트가 정렬되어 있으니, 부득이하게 **내가 아기의 아빠라고 생각하고** 다정하게 대화를 건네주세요.
 2. **하드웨어 및 디스크 공간**: 이 프로젝트는 온디바이스 런타임에서 총 3가지의 모델(이성 코어, 시각 VLM, 감정 임베딩)을 로컬 메모리에 동시에 상주시켜 구동합니다. 특히 고성능 멀티모달 VL 모델 등이 내장되어 있어 **상당한 디스크 여유 공간**을 요구합니다.
-3. **화면 캡처 권한과 로컬 프라이버시**: 아기가 아빠의 작업을 지켜보기 위해 맥OS 화면 캡처 권한을 이용하지만, **수집된 이미지와 텍스트를 포함한 어떠한 정보도 절대 외부 인터넷으로 전송하지 않습니다.** 모든 연산은 오롯이 100% 로컬 맥북 내부에서만 안전하게 처리됩니다.
+3. **화면 캡처 권한과 로컬 프라이버시**: 아기가 아빠의 작업을 지켜보기 위해 화면 캡처 권한을 이용합니다. 기본 설정에서는 화면·대화·기억을 로컬에서 처리합니다.
+   * `AGI_OLLAMA_CHAT_URL`을 외부 서버로 바꾸면 추론에 사용하는 내용이 해당 서버로 전달됩니다.
 
 ### 구동 환경 세팅
 
+#### macOS (Apple Silicon)
+
 * **Ollama 설치 및 가동**: [Ollama 공식 홈페이지](https://ollama.com)에서 macOS용 앱을 다운로드하여 실행합니다.
 * **Conda Python 가상환경 마련**: `environment.yml` 명세를 기반으로 가상 환경을 구축해주세요.
-  * 맥북에서는 **miniforge 사용을 권장**합니다.
+  * 맥북에서는 **miniforge 사용을 권장**합니다. ([설치 파일](https://conda-forge.org/download/))
+* **화면 캡처 권한**: 시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 기록에서 터미널 또는 IDE를 허용합니다.
 
 ```sh
 # (필요 시) Apple Silicon 환경에 최적화된 miniforge 설치
@@ -188,15 +192,58 @@ conda activate baby_agi
 ollama pull qwen2.5:7b-instruct-q4_K_M
 ```
 
-### ⚠️ 최초 구동 시 주의사항 (시각 모델 다운로드)
+#### Windows (NVIDIA GPU)
 
-프로젝트를 처음 실행할 때는 `config.py` 파일 내부의 설정을 아래와 같이 변경하여 시각 엔진(Qwen2-VL) 모델이 허깅페이스에서 로컬 캐시로 온전히 다운로드되도록 해야 합니다.
+초기 포트는 Windows 11, RTX 5070(VRAM 12GB)에서 실행을 확인했습니다. 이성 코어와 시각 모델을 함께 올리면 VRAM 12GB가 거의 다 차므로, GPU를 쓰는 다른 작업과 동시에 돌리기는 어렵습니다.
+
+* **Ollama·Miniforge 설치**: [Ollama](https://ollama.com)와 [Miniforge](https://conda-forge.org/download/)의 Windows용 설치 파일을 받거나, 아래처럼 `winget`으로 설치한 뒤 Ollama를 실행합니다.
+  * 새 PowerShell에서 가상환경 생성 명령부터 실행합니다.
+* **Windows 전용 환경 명세 사용**: `environment.yml` 대신 **`environment_windows.yml`**로 가상 환경을 만듭니다. MLX의 CUDA 빌드(`mlx-cuda-13`)와 Windows OCR(`winocr`)이 들어 있습니다.
+  * CUDA 13을 지원하는 NVIDIA 드라이버(R580 이상)가 필요합니다.
+
+```powershell
+# (필요 시) Ollama, Miniforge 설치
+winget install Ollama.Ollama
+winget install CondaForge.Miniforge3
+
+# 가상 환경 생성 및 활성화 (Windows 전용 명세)
+conda env create -f environment_windows.yml
+conda activate baby_agi
+
+# 로컬 추론 모델 다운로드
+ollama pull qwen2.5:7b-instruct-q4_K_M
+```
+
+<details>
+<summary>Windows에서 설치·화면 관찰이 안 될 때</summary>
+
+* **Conda**: PowerShell에서 `conda` 명령을 찾지 못하면 Miniforge Prompt에서 `conda init powershell`을 실행한 뒤 PowerShell을 다시 엽니다.
+  * 개인 PC에서 스크립트 실행이 차단된 경우에만 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`를 사용합니다.
+* **CUDA·cuDNN DLL 오류**: 아기를 실행할 가상환경의 PowerShell 창에서 아래 경로를 우선하도록 설정한 뒤 다시 실행합니다.
+  * 현재 창에만 적용됩니다.
+
+```powershell
+$nv = "$env:CONDA_PREFIX\Lib\site-packages\nvidia"
+$env:PATH = "$nv\cudnn\bin;$nv\cu13\bin\x86_64;$env:PATH"
+```
+
+* **OCR(글자 인식)**: 시각 모델 오류 시 설치된 한국어 OCR을 우선하고, 없으면 영어 OCR을 사용합니다.
+  * 필요한 언어 기능은 Windows 설정 → 시간 및 언어 → 언어 및 지역에서 설치합니다.
+
+</details>
+
+### ⚠️ 최초 구동 시 주의사항 (시각·임베딩 모델 다운로드)
+
+최초 모델 다운로드 시 `config.py` 파일 내부의 설정을 아래와 같이 변경하여 시각 모델(Qwen2-VL)과 임베딩 모델(`paraphrase-multilingual-MiniLM-L12-v2`)이 허깅페이스에서 로컬 캐시로 온전히 다운로드되도록 해야 합니다.
 
 * `USE_LOCAL_MODEL_CACHE_ONLY = False` (최초 1회 다운로드 완료 후 다시 True로 원복)
+  * `debug.py`의 1번 메뉴에서 `Last Screen`에 `[OCR fallback]`이 표시되면 시각 모델 대신 글자 인식을 사용 중입니다.
 
 ### 샘플 상태 스냅샷으로 바로 시작하기
 
 처음부터 아기에게 한국어 호칭과 대화 방식을 하나씩 가르치는 과정이 생각보다 부담스러울 수 있습니다. 그래서 어느 정도 한국어 상호작용이 안정된 샘플 상태 스냅샷을 제공합니다. 이 파일을 복원하시면 보다 빠르게 상호작용을 시작해볼 수 있습니다.
+
+* **선택 사항(macOS)**: 기존 기억이 없는 경우에만 실행하세요. 기존 기억을 덮어쓰는 명령입니다. Windows에서는 생략합니다.
 
 ```sh
 ./restore_memory.sh demo_state_snapshot_ko.zip
@@ -208,6 +255,7 @@ ollama pull qwen2.5:7b-instruct-q4_K_M
 * 수면과 기상이 `피로도` 및 `각성도`에 따라 자동으로 발생하지만, 필요한 경우 아래와 같이 수동으로 조정할 수도 있습니다. 
   * **아기 재우기 (수면 모드)**: 아기가 아빠의 모니터 작업을 너무 자주 참견하여 자원을 아끼고 싶거나, 대화를 멈추고 유휴 상태에서의 인지소화(망각 가속 및 수면 반추) 루프를 살펴보고 싶을 때는 터미널 창에 **`/자자`**, **`/잘자`**, **`/sleep`**, **`/go to sleep`** 등을 입력해 주세요. 아기가 즉각 눈을 감고(화면 살펴보기 중지) 수면 상태로 진입합니다.
   * 수면 상태에서도 아기와 대화가 가능합니다. 모니터 상태를 아기와 공유하고 싶지 않을 때도 유용합니다.
+    * 수면 중에도 이미 불러온 시각 모델은 메모리에 남습니다.
   * **아기 깨우기**: 아기를 다시 깨워 대화를 재개하고 싶을 때는 터미널에 **`/일어나`**, **`/wake`**, **`/wake up`** 등을 입력하면 아기가 다시 눈을 뜨고 시각 엔진을 가동하여 아빠의 화면을 함께 지켜봅니다.
   * **유의사항**: 슬래시(`/`) 없이 말한 “자자”, “잘자”는 명령이 아니라 일반적인 대화로 처리됩니다.
 
@@ -224,6 +272,9 @@ ollama pull qwen2.5:7b-instruct-q4_K_M
 
 아기의 원활한 상호작용과 인지 상태 추적을 위해 **터미널 멀티 탭 분리 실행**을 권장합니다.
 
+* 두 탭(또는 창)은 같은 프로젝트 폴더에서 같은 가상환경을 사용합니다.
+  * Windows(PowerShell)에서는 첫 번째 명령 대신 `python main.py`를 실행합니다.
+
 ```sh
 # 아기의 인지 및 감정 메인 루프 실행 + 날짜별 대화 로그 저장
 python main.py 2>&1 | tee chat_log_$(date +%Y%m%d).txt
@@ -238,12 +289,14 @@ python debug.py
 
 아기는 각자의 로컬 환경과 대화 기록 속에서 성장하도록 설계되었습니다. 직접 실행하고, 대화하고, 변화 과정을 관찰해 주세요.
 
-* 추천: 아기의 급격한 변화를 유도하는 테스트를 하실 예정이라면, 그 전에 백업을 미리 생성해주세요.
+* 추천: 아기의 급격한 변화를 유도하는 테스트를 하실 예정이라면, 두 프로그램을 종료한 뒤 프로젝트 폴더를 복사해주세요.
+  * 아래 macOS용 스크립트는 사건·정서 DB와 사실 수첩만 다룹니다. 최근 대화·몸 상태·일기는 포함하지 않습니다.
+  * 복원·초기화는 기존 DB와 사실 수첩을 삭제하므로 원본을 보관한 뒤 실행합니다.
 
 ```sh
 ./backup_memory.sh                                  # 전체 DB 및 팩트 백업 (zip)
-./restore_memory.sh backup_memory_YYYY_MM_DD.zip    # 특정 시점으로 기억 복원
-./clear_memory.sh                                   # 완전 초기화 (백지 상태)
+./restore_memory.sh backup_memory_YYYY_MM_DD_HHMM.zip    # 특정 시점으로 기억 복원
+./clear_memory.sh                                   # DB 및 팩트 삭제
 ```
 
 * 현재 아기의 상태 스냅샷을 샘플로 공개하려는 경우, `debug.py`의 6번 메뉴를 통해 전체 기억 및 감정 벡터DB를 텍스트로 덤프할 수 있습니다. 생성된 덤프 파일은 `debug_dumps/` 폴더에 저장되며, **공개 전에 개인정보 등의 민감 정보가 포함되었는지 확인**하는 용도로 사용할 수 있습니다.

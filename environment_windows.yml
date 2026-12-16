@@ -1,0 +1,18 @@
+name: baby_agi
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+    - mss
+    - pillow
+    - mlx-cuda-13
+    - mlx-lm
+    - mlx-vlm
+    - torch
+    - torchvision
+    - pyautogui
+    - winocr
+    - chromadb
+    - sentence-transformers

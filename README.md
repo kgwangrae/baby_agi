@@ -165,19 +165,23 @@ This very small embedding model connects subtle Korean-English semantic nuance w
 
 ## 7. Execution & Maintenance
 
-This project is optimized for Apple Silicon.
+This project is optimized for Apple Silicon. An initial Windows (NVIDIA GPU) port is also available. It has also been run on Windows with an NVIDIA GPU; see [Windows (NVIDIA GPU)](#windows-nvidia-gpu) below for that setup.
 
 ### ⚠️ Before You Run
 
 1. **Persona Constraint (Family Relationship):** Baby currently has no mother. Because of the system architecture, the prompt strictly aligns Baby to recognize and interact with the user as "Dad." Please interact with Baby kindly under the assumption that **you are Baby's dad**.
 2. **Hardware and Disk Space:** This project keeps three models in local memory at the same time: the reasoning core, the visual VLM, and the emotional embedding model. Since it includes a high-performance multimodal vision-language model, it requires **substantial free disk space**.
-3. **Screen Capture Permission and Local Privacy:** Baby uses macOS screen-capture permission to watch Dad's work, but **no captured image, text, or other data is ever sent to the internet.** All computation is processed 100% locally inside the MacBook.
+3. **Screen Capture Permission and Local Privacy:** Baby uses screen-capture permission to watch Dad's work. By default, screen images, conversations, and memories are processed locally.
+   * If `AGI_OLLAMA_CHAT_URL` points to an external server, reasoning inputs are sent to that server.
 
 ### Environment Setup
 
+#### macOS (Apple Silicon)
+
 * **Install and Run Ollama:** Download and run the macOS app from the [official Ollama website](https://ollama.com).
 * **Prepare a Conda Python Environment:** Build the environment from `environment.yml`.
-  * On MacBook, **miniforge is recommended**.
+  * On MacBook, **miniforge is recommended**. ([Installer](https://conda-forge.org/download/))
+* **Screen capture permission:** Allow screen recording for your terminal or IDE in System Settings → Privacy & Security → Screen & System Audio Recording.
 
 ```sh
 # (If needed) Install Miniforge optimized for Apple Silicon
@@ -191,15 +195,58 @@ conda activate baby_agi
 ollama pull qwen2.5:7b-instruct-q4_K_M
 ```
 
-### ⚠️ First-Time Boot Note (Vision Model Download)
+#### Windows (NVIDIA GPU)
 
-On the first run, change the following setting inside `config.py` so the vision engine (Qwen2-VL) can fully download from Hugging Face into the local cache.
+The initial port was verified on Windows 11 with an RTX 5070 (12 GB VRAM). With the reasoning core and the vision model both loaded, 12 GB of VRAM is almost fully used, so there is little room for other GPU workloads at the same time.
+
+* **Install Ollama and Miniforge:** Download the Windows installers for [Ollama](https://ollama.com) and [Miniforge](https://conda-forge.org/download/), or install both with `winget` as shown below. Then launch Ollama.
+  * Open a new PowerShell window for the environment creation commands.
+* **Use the Windows environment file:** Build the environment from **`environment_windows.yml`** instead of `environment.yml`. It includes the CUDA build of MLX (`mlx-cuda-13`) and Windows OCR (`winocr`).
+  * Use an NVIDIA driver that supports CUDA 13 (R580 or newer).
+
+```powershell
+# (If needed) Install Ollama and Miniforge
+winget install Ollama.Ollama
+winget install CondaForge.Miniforge3
+
+# Create and activate the virtual environment (Windows environment file)
+conda env create -f environment_windows.yml
+conda activate baby_agi
+
+# Pull the local reasoning model
+ollama pull qwen2.5:7b-instruct-q4_K_M
+```
+
+<details>
+<summary>Windows setup or screen observation issues</summary>
+
+* **Conda:** If PowerShell cannot find `conda`, run `conda init powershell` from Miniforge Prompt and reopen PowerShell.
+  * On your own PC, if script execution is blocked, use `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+* **CUDA or cuDNN DLL errors:** In the PowerShell window with Baby's environment activated, set these paths first, then restart Baby.
+  * This applies only to the current window.
+
+```powershell
+$nv = "$env:CONDA_PREFIX\Lib\site-packages\nvidia"
+$env:PATH = "$nv\cudnn\bin;$nv\cu13\bin\x86_64;$env:PATH"
+```
+
+* **OCR (text recognition):** If the vision model fails, Baby uses installed Korean OCR, falling back to English if installed.
+  * Install the required language feature in Settings → Time & language → Language & region.
+
+</details>
+
+### ⚠️ First-Time Boot Note (Vision and Embedding Model Downloads)
+
+To download the models for the first time, change the following setting inside `config.py` so the vision model (Qwen2-VL) and embedding model (`paraphrase-multilingual-MiniLM-L12-v2`) can download from Hugging Face into the local cache.
 
 * `USE_LOCAL_MODEL_CACHE_ONLY = False` (After the first download completes, restore it to `True`.)
+  * In option 1 of `debug.py`, `[OCR fallback]` in `Last Screen` means text recognition is being used instead of the vision model.
 
 ### Start from the Sample State Snapshot
 
 Teaching forms of address and interaction patterns from scratch can take more effort than expected. A sample snapshot with relatively stable interaction is provided so you can start faster.
+
+* **Optional (macOS):** Run this only if there are no existing memories; it overwrites them. Skip this step on Windows.
 
 ```sh
 # Currently, only available in Korean
@@ -212,6 +259,7 @@ Teaching forms of address and interaction patterns from scratch can take more ef
 * Sleep and wake can happen automatically based on `fatigue` and `arousal`, but you can also control them manually when needed.
   * **Putting Baby to Sleep (Sleep Mode):** If Baby comments on Dad's monitor work too often and you want to save resources, or if you want to pause the conversation and observe idle cognitive digestion (accelerated forgetting and sleep reflection), type commands such as **`/자자`**, **`/잘자`**, **`/sleep`**, or **`/go to sleep`** into the terminal. Baby will immediately close its eyes (stop screen observation) and enter sleep mode.
   * You can still talk to Baby while it is asleep. This is useful when you do not want to share the current monitor state with Baby.
+    * The loaded vision model remains in memory during sleep.
   * **Waking Baby Up:** To wake Baby and resume interaction, type **`/일어나`**, **`/wake`**, or **`/wake up`** into the terminal. Baby will open its eyes again, start the vision engine, and watch Dad's screen together.
   * **Note:** Without the slash (`/`), phrases such as “자자” or “잘자” are treated as ordinary conversation, not commands.
 
@@ -228,6 +276,9 @@ Short execution examples are available in [`demo/ko`](demo/ko/). Currently, it i
 
 For smooth interaction and cognitive-state tracking, **separate terminal tabs** are recommended.
 
+* Use the same project directory and environment in both tabs (or windows).
+  * On Windows (PowerShell), use `python main.py` instead of the first command below.
+
 ```sh
 # Run Baby's main cognitive and emotional loop + save date-based chat logs
 python main.py 2>&1 | tee chat_log_$(date +%Y%m%d).txt
@@ -242,12 +293,14 @@ python debug.py
 
 Baby is designed to grow inside each person's local environment and conversation history. Run it yourself, talk to it, and observe how it changes.
 
-* Recommendation: If you plan to run tests that may cause rapid changes in Baby, create a backup first.
+* Recommendation: If you plan to run tests that may cause rapid changes in Baby, stop both programs and copy the project directory first.
+  * The macOS scripts below cover only the memory and emotion databases and the fact notepad, not recent conversations, body state, or diary files.
+  * Restoration and reset delete existing databases and facts; keep a copy of the original.
 
 ```sh
 ./backup_memory.sh                                  # Back up full DB and facts as a zip
-./restore_memory.sh backup_memory_YYYY_MM_DD.zip    # Restore memory to a specific point
-./clear_memory.sh                                   # Full reset to blank state
+./restore_memory.sh backup_memory_YYYY_MM_DD_HHMM.zip    # Restore memory to a specific point
+./clear_memory.sh                                   # Delete DB and facts
 ```
 
 * If you want to publish Baby's current state snapshot as a sample, use menu option 6 in `debug.py` to dump the full memory and emotion vector DBs as text. The generated dump file is saved under `debug_dumps/`; use it to check for private or sensitive information before publishing.

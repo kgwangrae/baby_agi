@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -9,11 +10,9 @@ from config import VLM_MODEL_PATH, apply_model_cache_policy
 
 apply_model_cache_policy()
 
+# Windows 다중 모니터의 DPI 설정을 위해 mss를 먼저 불러온다.
 import mss
 import pyautogui
-from mlx_vlm import generate, load
-from mlx_vlm.utils import load_config
-from ocrmac import ocrmac
 from PIL import Image
 
 from tools import remove_forbidden_han
@@ -25,7 +24,7 @@ class VisualObserver:
     REPETITION_PENALTY = 1.2
     DEFAULT_SCALE_FACTOR = 0.8
     TEMP_IMAGE_PATH = Path("ai_eye_current_view.jpg")
-    SCREEN_UNAVAILABLE_SUMMARY = "[I cannot see the screen right now. Dad's MacBook display may be locked or unavailable.]"
+    SCREEN_UNAVAILABLE_SUMMARY = "[I cannot see the screen right now. Dad's display may be locked or unavailable.]"
 
     def __init__(self, model_path: str | None = None) -> None:
         self.model_path = model_path or VLM_MODEL_PATH
@@ -38,6 +37,10 @@ class VisualObserver:
         self._last_capture_error: str | None = None
 
         try:
+            # CUDA DLL 등 모델 패키지의 import 오류도 OCR 대체 경로에서 처리한다.
+            from mlx_vlm import load
+            from mlx_vlm.utils import load_config
+
             with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull), \
                 contextlib.redirect_stderr(devnull):
                 self.model, self.processor = load(self.model_path)
@@ -99,14 +102,16 @@ class VisualObserver:
                 ],
             },
         ]
-        formatted_prompt = self.processor.apply_chat_template(
-            conversation=messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        observer_prompt = formatted_prompt.replace("assistant", "observer")
-
         try:
+            from mlx_vlm import generate
+
+            formatted_prompt = self.processor.apply_chat_template(
+                conversation=messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            observer_prompt = formatted_prompt.replace("assistant", "observer")
+
             if verbose:
                 output = generate(
                     self.model,
@@ -190,12 +195,36 @@ class VisualObserver:
         extracted_texts = []
         for img_path in img_paths:
             try:
-                annotations = ocrmac.OCR(
-                    img_path,
-                    recognition_level="accurate",
-                    language_preference=VisualObserver.get_pref_lang(),
-                ).recognize()
-                extracted_texts.append(" ".join(annotation[0] for annotation in annotations if annotation[0]))
+                if sys.platform == "darwin":
+                    from ocrmac import ocrmac
+
+                    annotations = ocrmac.OCR(
+                        img_path,
+                        recognition_level="accurate",
+                        language_preference=VisualObserver.get_pref_lang(),
+                    ).recognize()
+                    extracted_texts.append(" ".join(annotation[0] for annotation in annotations if annotation[0]))
+
+                elif sys.platform == "win32":
+                    import winocr
+                    from winrt.windows.globalization import Language
+                    from winrt.windows.media.ocr import OcrEngine
+
+                    # Windows의 OCR 언어 기능은 별도 설치되므로, 지원하는 언어만 선택한다.
+                    lang = next(
+                        (tag for tag in VisualObserver.get_pref_lang()
+                         if OcrEngine.is_language_supported(Language(tag))),
+                        None,
+                    )
+                    if lang is None:
+                        raise RuntimeError("Install Korean or English OCR in Windows language settings.")
+                    with Image.open(img_path) as img:
+                        # Windows OCR의 최대 이미지 크기에 맞춰 필요한 경우에만 축소한다.
+                        limit = OcrEngine.max_image_dimension
+                        img.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+                        result = winocr.recognize_pil_sync(img, lang)
+                    extracted_texts.append(result["text"])
+
             except Exception as error:
                 print(f"[System] OCR failed: {error}")
                 extracted_texts.append("")

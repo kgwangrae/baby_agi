@@ -3,11 +3,16 @@ from __future__ import annotations
 import json
 import os
 import re
-import select
 import sys
-import termios
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import select
+    import termios
+    import tty
+
 import time
-import tty
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
@@ -40,21 +45,40 @@ _NO_CHROMA_FALLBACK = object()
 
 
 class NonBlockingKeyboard:
+    """엔터 없이 키 한 글자를 즉시 읽는다. 눌린 키가 없으면 ""를 돌려준다."""
+
     def __enter__(self) -> "NonBlockingKeyboard":
-        self.file_descriptor = sys.stdin.fileno()
-        self.old_settings = termios.tcgetattr(self.file_descriptor)
-        tty.setcbreak(self.file_descriptor)
+        if sys.platform == "win32":
+            pass  # Windows 콘솔은 터미널 설정을 바꿀 필요가 없다
+        else:
+            self.file_descriptor = sys.stdin.fileno()
+            self.old_settings = termios.tcgetattr(self.file_descriptor)
+            tty.setcbreak(self.file_descriptor)
         return self
 
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
-        termios.tcsetattr(self.file_descriptor, termios.TCSADRAIN, self.old_settings)
+        if sys.platform == "win32":
+            pass  # 바꾼 설정이 없으니 되돌릴 것도 없다
+        else:
+            termios.tcsetattr(self.file_descriptor, termios.TCSADRAIN, self.old_settings)
 
     @staticmethod
     def get_key() -> str:
-        readable, _, _ = select.select([sys.stdin], [], [], 0)
-        if readable:
-            return sys.stdin.read(1).lower()
-        return ""
+        if sys.platform == "win32":
+            if not msvcrt.kbhit():
+                return ""
+            key = msvcrt.getwch()
+            if key in ("\x00", "\xe0"):  # 방향키·기능키는 두 글자로 온다: 둘 다 버림
+                msvcrt.getwch()
+                return ""
+            if key == "\x03":  # Ctrl+C
+                raise KeyboardInterrupt
+            return key.lower()
+        else:
+            readable, _, _ = select.select([sys.stdin], [], [], 0)
+            if readable:
+                return sys.stdin.read(1).lower()
+            return ""
 
 
 def clear_screen() -> None:

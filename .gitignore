@@ -35,11 +35,13 @@ Thumbs.db
 memory_db/
 emotion_db/
 facts.json
+facts.json.tmp
 backup_memory_*.zip
 debug_dumps
 diary/
 chat_log_*.txt
 ai_eye_current_view.jpg
 runtime_state.json
+runtime_state.tmp
 recent_context.json
 recent_context.tmp

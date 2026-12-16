@@ -3,7 +3,9 @@ import json
 import math
 import operator
 import re
+import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 import unicodedata
 
@@ -257,6 +259,21 @@ def _close_json_tail(text: str) -> str:
         clean_text += closing_pairs[stack.pop()]
 
     return clean_text
+
+
+def replace_state_file(source: Path, destination: Path) -> None:
+    """Replace a completed state file without deleting the previous version first."""
+    # Windows에서는 debug.py 등의 짧은 읽기 작업과 파일 교체가 충돌할 수 있다.
+    # 접근 거부(5)도 이때 발생할 수 있으므로 짧게 재시도하고, 계속 실패하면 오류를 알린다.
+    for _ in range(3):
+        try:
+            source.replace(destination)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            time.sleep(0.1)
+    source.replace(destination)
 
 
 def write_fact(notepad: Any, key: str, value: str) -> str:

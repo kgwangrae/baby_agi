@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import random
 import re
 import time
@@ -14,7 +13,7 @@ from typing import Any
 
 from body import BodyState
 from config import EMBEDDING_MODEL_NAME, apply_model_cache_policy
-from tools import remove_forbidden_han
+from tools import remove_forbidden_han, replace_state_file
 
 apply_model_cache_policy()
 
@@ -30,8 +29,8 @@ class FactNotepad:
 
     DEFAULT_FACTS = {
         "정체성 (Identity)": (
-            "아빠의 맥북 안에 사는 귀여운 아기 "
-            "(A cute AI baby living in Dad's MacBook)"
+            "아빠의 컴퓨터 안에 사는 귀여운 아기 "
+            "(A cute AI baby living in Dad's computer)"
         ),
         "호칭 (Title)": "아빠 (Dad)",
     }
@@ -118,7 +117,7 @@ class FactNotepad:
         temp_path = self.file_path.with_suffix(f"{self.file_path.suffix}.tmp")
         with temp_path.open("w", encoding="utf-8") as file:
             json.dump(self.facts, file, ensure_ascii=False, indent=4)
-        os.replace(temp_path, self.file_path)
+        replace_state_file(temp_path, self.file_path)
 
     @classmethod
     def _is_valid_fact(cls, key: str, value: str) -> bool:

@@ -14,7 +14,7 @@ from interaction import TerminalUI
 from memory import FactNotepad, MemoryManager
 from perception import VisualObserver
 from reasoning import ReasoningEngine
-from tools import calculate_math, parse_json_object, remove_forbidden_han, write_fact
+from tools import calculate_math, parse_json_object, remove_forbidden_han, replace_state_file, write_fact
 
 RECENT_CONTEXT_PATH = Path("recent_context.json")
 RECENT_CONTEXT_MAX_TURNS = 8
@@ -910,7 +910,7 @@ def _write_runtime_state(
     temp_path = RUNTIME_STATE_PATH.with_suffix(".tmp")
     with temp_path.open("w", encoding="utf-8") as file:
         json.dump(payload, file, ensure_ascii=False, indent=2)
-    temp_path.replace(RUNTIME_STATE_PATH)
+    replace_state_file(temp_path, RUNTIME_STATE_PATH)
 
 
 def _load_recent_context(file_path: Path = RECENT_CONTEXT_PATH) -> list[dict[str, str]]:
@@ -946,7 +946,7 @@ def _save_recent_context(turns: list[dict[str, str]], file_path: Path = RECENT_C
     temp_path = file_path.with_suffix(".tmp")
     with temp_path.open("w", encoding="utf-8") as file:
         json.dump(trimmed_turns, file, ensure_ascii=False, indent=2)
-    temp_path.replace(file_path)
+    replace_state_file(temp_path, file_path)
 
 
 def _append_recent_context(
