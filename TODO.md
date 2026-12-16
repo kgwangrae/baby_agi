@@ -1,5 +1,9 @@
 # TODO: Future Design Ideas
 
+This document preserves early design ideas and the thinking behind them. Current implementation plans, progress, and experiments are tracked in the development repository's research roadmap and topic-specific issues.
+
+*AI-translated from the [Korean original](TODO_ko.md).*
+
 ## Short Term: Self-Regulation and Cognitive Digestion
 
 The core theme for short-term improvements is autonomy: the ability to think, regulate, and push back when necessary. This is not just about adding more features; the focus is on reducing system overhead and building a sustainable architecture.

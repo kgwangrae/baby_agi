@@ -8,7 +8,7 @@
 * `BABY-AGI` (pronounced *ah-gi*, also meaning "baby" in Korean) is an experiment toward Artificial General Intelligence.
   * Beyond a simple chatbot or static LLM wrapper, it explores a local agent that changes with **emotion** and available resources: an agent that can adapt quickly across situations, behave more safely and ethically, and dynamically account for compute cost.
 
-* The following is an excerpt from the [Korean demo](demo/ko/chat_260527_demo.txt).
+* The following is an excerpt from the [Korean demo](demo/ko/chat_260525_demo.txt).
   * The point is not perfect translation. The interesting part is the learning trace: small mistakes, rough generalization, and feedback-driven acquisition of relationship-specific language rules.
 
 ```text
@@ -29,6 +29,8 @@
 * This project implements a tiny digital lifeform inside a MacBook that interacts with "Dad" (the user), mirroring the curiosity, emotional volatility, and learning patterns of a toddler.
 * `Baby` spoke its very first words to Dad on May 19, 2026.
 * **Tip:** To observe Baby's inner monologue, emotional shifts, memory activity, fatigue, and sleep pressure in real time, run `debug.py` alongside the main loop.
+
+*AI-translated from the [Korean original](README_ko.md).*
 
 ## 0. The Core Project Manifesto
 
