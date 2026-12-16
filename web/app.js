@@ -453,6 +453,7 @@ $("quit").onclick = () => {
     "Baby를 종료할까요?",
     [
       current?.phase === "running" ? "이미 받은 메시지까지 처리한 뒤 종료해요." : "",
+      current?.phase === "ready" && current.model_pending ? "시작 전에 종료하면 이번 모델 선택은 저장되지 않아요." : "",
       $("message").value ? "작성 중인 글은 사라져요. 필요한 내용은 먼저 복사해 주세요." : "",
       note,
     ]
@@ -490,6 +491,7 @@ $("modelBadge").onclick = () => {
   document.querySelector('[data-view="status"]').click();
   if (matchMedia("(max-width: 800px)").matches && !document.body.classList.contains("inspecting"))
     $("inspect").click();
+  if (!$("modelPanel").hidden) $("modelPanel").open = true;
   $("modelInfo").focus();
 };
 $("eyesBtn").onclick = () => {

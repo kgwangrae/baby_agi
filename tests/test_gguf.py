@@ -107,8 +107,8 @@ class ImportTests(unittest.TestCase):
 
     def test_recommended_model_is_downloaded_only_on_request_and_applied_after_install(self):
         pc = model_profiles.Profile("RTX 5070", 7, 14, "nvidia")
-        exaone = model_profiles.CHOICES["nvidia"]["on"][1].tag
-        moe = model_profiles.CHOICES["nvidia"]["off"][1].tag
+        exaone = "exaone3.5:7.8b-instruct-q4_K_M"
+        moe = "gemma4:26b-a4b-it-q4_K_M"
         listed = {}
         failures = [OSError("디스크 공간 부족")]
 
@@ -129,7 +129,7 @@ class ImportTests(unittest.TestCase):
                 patch.object(gguf, "models", side_effect=lambda server: dict(listed)), \
                 patch.object(gguf, "request", return_value={"capabilities": ["completion"]}), \
                 patch.object(model_profiles, "pull_model", side_effect=pull) as download:
-            for slot, name, message in (("both", exaone, "켤 때와 끌 때"), ("on", moe, "끌 때"),
+            for slot, name, message in (("both", exaone, "켤 때와 끌 때"), ("on", moe, "다운로드"),
                                         ("on", exaone, "다운로드"), ("on", "other:latest", "목록")):
                 with self.subTest(slot=slot, name=name), self.assertRaisesRegex(ValueError, message):
                     self.session.choose_model(slot, name)

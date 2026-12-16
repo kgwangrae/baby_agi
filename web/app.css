@@ -37,14 +37,18 @@ h2 {font-size: 1.22rem; letter-spacing: -.04em}
 h3 {font-size: 1.03rem; margin: 28px 0 10px}
 small, time, p, .foot {color: var(--muted)}
 p {font-size: .94rem; margin: 10px 0 16px; white-space: pre-wrap; overflow-wrap: anywhere}
-.modelActions {display: flex; align-items: center; flex-wrap: wrap; gap: 8px}
+.modelActions {display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px}
+.modelActions button {flex: 1 1 0; padding-inline: 6px; white-space: nowrap}
 #modelBadge {max-width: 75%; overflow-wrap: anywhere; white-space: normal; text-align: right}
 #modelInfo {white-space: pre-line; font-size: .88rem; overflow-wrap: anywhere; margin-bottom: 0}
-#modelPanel {border: 1px solid var(--line); border-radius: 14px; padding: 4px 14px 14px; margin: 14px 0 8px; min-width: 0}
-#modelPanel legend {font-size: .95rem; font-weight: 650; padding: 0 6px}
-#modelPanel .select {margin: 10px 0; font-size: .9rem; white-space: nowrap}
-#modelPanel select {min-width: 0; text-overflow: ellipsis}
-#modelHint {font-size: .86rem; margin: 6px 0 10px; word-break: keep-all}
+#modelSummary {display: block; margin-top: 3px; font-weight: 400; font-size: .85rem; overflow-wrap: anywhere}
+#modelPanel .select {display: grid; grid-template-columns: 4.2rem minmax(0, 1fr); margin: 0 0 10px; font-size: .92rem}
+#modelPanel select {min-width: 0; width: 100%; text-overflow: ellipsis}
+#modelPanel[open] #modelSummary {display: none}
+#modelMeta {display: block; text-align: right; overflow-wrap: anywhere; margin: -5px 0 10px}
+#modelMeta:empty {display: none}
+#modelHint {font-size: .87rem; line-height: 1.55; padding: 10px 12px; margin-bottom: 10px; border-radius: 10px;
+  white-space: pre-line; overflow-wrap: anywhere; word-break: keep-all; color: #82411d; background: #fff4e5}
 #modelHint:empty {display: none}
 .chatHead {padding: 22px 28px 12px; min-height: 76px}
 #intro {margin: auto 0; padding: 18px 20px 12%; overflow: auto; text-align: center}

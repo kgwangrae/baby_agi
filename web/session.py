@@ -12,7 +12,7 @@ import model_profiles
 from experiment import checked, saved_conditions
 from interaction import InputQueue, RecentSelection, load_recent_context
 from tools import parse_emotion_prediction
-from web import gguf
+from web import archive, gguf
 from web.records import read_object
 
 
@@ -28,6 +28,7 @@ class Session(InputQueue):
         self.recent_selection: RecentSelection | None = None
         self.model_choices = model_profiles.slot_choices(None)
         self.model_pending = False
+        self._changing_runtime = False
         self.reload_saved_state()
         self.trend = deque(maxlen=400)
         self.trend_count = 0
@@ -67,23 +68,54 @@ class Session(InputQueue):
                 self.model_choices = model_profiles.slot_choices(self.state.get("model_choices"))
             self.state_version += 1
 
+    def verify_storage(self, version: int) -> None:
+        if self.phase != "ready":
+            raise ValueError("Baby를 종료한 뒤 앱을 다시 열어 시작 전 화면에서 진행하세요.")
+        if version != self.state_version:
+            raise ValueError("저장 상태가 달라졌어요. 범위를 다시 확인하세요.")
+
+    def change_storage(self, scope: str, version: int, source=None) -> dict:
+        # 다른 탭에서 시작한 모델 설치가 복원한 선택을 뒤늦게 덮지 않게 한다.
+        # 실행 폴더 교체는 서버가 직렬화한다. 압축을 푸는 동안에도 상태 조회는 열어 둔다.
+        runtime = "runtime" in archive.groups(scope)
+        with self._condition:
+            self.verify_storage(version)
+            if runtime and self.installing:
+                raise ValueError("모델 준비가 끝나면 몸 상태와 모델 선택을 바꿀 수 있어요.")
+            self._changing_runtime = runtime
+        try:
+            notice = archive.change(scope, source)
+            with self._condition:
+                if runtime:
+                    self.model_pending = False
+                    self.model_plan = None
+                    self.install_note = ""
+                self.reload_saved_state()
+                return dict(self.snapshot(0), storage_notice=notice)
+        finally:
+            with self._condition:
+                self._changing_runtime = False
+
     def trend_snapshot(self):
         with self._condition:
             return {"points": list(self.trend), "total": self.trend_count}
 
     def plan_models(self) -> list[str]:
         with self._condition:
-            if self.installing or self.phase not in ("ready", "running"):
-                raise ValueError("현재는 설치 목록을 확인할 수 없어요.")
+            self._check_model_change()
+            choices = self.model_choices
         # 직접 고른 모델이 있는 쪽의 기본 모델은 받지 않는다.
-        plan = model_profiles.missing_models([slot for slot in model_profiles.SLOTS if not self.model_choices[slot]])
+        plan = model_profiles.missing_models([slot for slot in model_profiles.SLOTS if not choices[slot]])
         with self._condition:
-            if self.installing or self.phase not in ("ready", "running"):
-                raise ValueError("실행 상태가 바뀌었어요. 모델 준비에서 다시 확인하세요.")
+            self._check_model_change()
+            if choices != self.model_choices:
+                raise ValueError("모델 선택이 바뀌었어요. 모델 준비에서 다시 확인하세요.")
             self.model_plan = plan
         return plan[1]
 
     def _check_model_change(self) -> None:
+        if self._changing_runtime:
+            raise ValueError("복원이나 초기화가 끝나면 모델을 바꿀 수 있어요.")
         if self.installing or self.phase not in ("ready", "running") or (self.phase == "running" and self.model_pending):
             raise ValueError("모델 준비나 전환이 끝난 뒤 다시 시도하세요.")
 
@@ -91,6 +123,8 @@ class Session(InputQueue):
         # slot이 없으면 선택은 그대로 두고 설치 목록만 다시 읽게 한다.
         if slot:
             self.model_choices = {**self.model_choices, slot: name}
+            if self.phase == "ready":
+                self.state_version += 1  # 다른 탭에도 시작할 때 적용할 조건을 다시 보낸다.
         self.model_plan = None
         self.install_note = note
         self.model_pending = True
@@ -98,7 +132,8 @@ class Session(InputQueue):
 
     def requested_model(self) -> dict[str, str] | None:
         with self._condition:
-            return dict(self.model_choices) if self.model_pending and not self._closed else None
+            # 종료 요청 전에 접수한 선택도 다음 대화나 마지막 저장에 반영한다.
+            return dict(self.model_choices) if self.model_pending else None
 
     def _device(self) -> model_profiles.Profile:
         if self.profile is None:
@@ -129,7 +164,7 @@ class Session(InputQueue):
             if stream is not None:
                 name = gguf.register(server, stream, length, self._progress, self.exit_requested.is_set)
             elif name:
-                tag, recommended = model_profiles.choice_target(self._device(), slot, name)
+                tag, recommended = model_profiles.choice_target(self._device(), name)
                 tags = gguf.models(server)
                 listed = {model_profiles.installed_name(item): item for item in tags}
                 found = listed.get(model_profiles.installed_name(tag))

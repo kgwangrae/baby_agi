@@ -12,7 +12,7 @@ from experiment import DEFAULTS
 class RestScheduler:
     """쉬는 시간에 생각·기억 정리 중 하나가 생길 기회만 정한다. 내용은 정하지 않는다."""
 
-    # 초 단위의 초기 실험값(#5, #39). 인간의 수면 주기를 그대로 옮긴 값은 아니다.
+    # 초 단위의 초기 실험값. 인간의 수면 주기를 그대로 옮긴 값은 아니다.
     SLEEP_SPEED = DEFAULTS["SLEEP_SPEED"]
     THOUGHT_INTERVAL = DEFAULTS["THOUGHT_INTERVAL"]
     DIGEST_INTERVAL = DEFAULTS["DIGEST_INTERVAL"]

@@ -17,7 +17,7 @@ from experiment import DEFAULTS
 from config import apply_model_cache_policy
 from model_loading import load_embedding_model
 from embedding_input import encode_search_inputs, episode_parts, search_input, without_prediction
-from tools import excerpt, remove_forbidden_han, replace_state_file
+from tools import excerpt, has_forbidden_han, remove_forbidden_han, repair_forbidden_han_leaks, replace_state_file
 
 apply_model_cache_policy()
 
@@ -1133,9 +1133,10 @@ class MemoryManager:
         # 한 기회에는 한 묶음만 처리합니다. 꿈을 직접 경험과 섞거나, 문맥 한도에서
         # 잘려 모델이 읽지도 않은 원본까지 삭제하지 않도록 출처·길이를 먼저 맞춥니다.
         for candidate_id, document, metadata in archive_candidates:
-            clean_document = remove_forbidden_han(document).strip()
+            # 뜻을 보존해 옮길 수 없는 기록은 원래 자리에 두고 다른 후보부터 보관합니다.
+            clean_document = repair_forbidden_han_leaks(document).strip()
             metadata = metadata or {}
-            if self._is_empty_memory(clean_document):
+            if has_forbidden_han(clean_document) or self._is_empty_memory(clean_document):
                 continue
             candidate_source = self._memory_source(clean_document, metadata)
             if chunk and candidate_source != source:
@@ -1248,13 +1249,13 @@ class MemoryManager:
 
         for document, metadata in zip(documents, metadatas, strict=True):
             metadata = metadata or {}
-            clean_document = remove_forbidden_han(
+            clean_document = repair_forbidden_han_leaks(
                 document.replace("[EPISODE]", "")
                 .replace("[TRAUMA]", "")
                 .replace("[CONSOLIDATED]", "")
                 .strip()
             )
-            if self._is_empty_memory(clean_document):
+            if has_forbidden_han(clean_document) or self._is_empty_memory(clean_document):
                 return "", {}, ""  # 모델이 읽지 못한 원본까지 대체하지 않습니다.
 
             kind = str(metadata.get("kind", "episode")).lower()

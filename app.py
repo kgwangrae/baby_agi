@@ -91,20 +91,13 @@ class Handler(BaseHTTPRequestHandler):
                 return pool.submit(function, *args).result()
         return archive.inspect_databases(existing, function, *args)
 
-    def verify_storage(self, version):
-        session = self.server.session
-        if session.phase != "ready":
-            raise ValueError("Baby를 종료한 뒤 앱을 다시 열어 시작 전 화면에서 진행하세요.")
-        if version != session.state_version:
-            raise ValueError("저장 상태가 달라졌어요. 범위를 다시 확인하세요.")
-
     def restore(self, size):
         if not 0 < size <= archive.LIMIT + 64 * 1024 ** 2:
             raise ValueError("지원하는 ZIP 크기를 넘었거나 빈 파일입니다.")
         scope = self.headers.get("X-Baby-Scope", "")
         archive.groups(scope)
         version = int(self.headers.get("X-Baby-Version", "-1"))
-        self.verify_storage(version)
+        self.server.session.verify_storage(version)
         with TemporaryFile() as upload:
             while size:
                 block = self.rfile.read(min(size, 1024 * 1024))
@@ -113,11 +106,7 @@ class Handler(BaseHTTPRequestHandler):
                 upload.write(block)
                 size -= len(block)
             with self.server.records_lock:
-                self.verify_storage(version)
-                notice = archive.change(scope, upload)
-                self.server.session.reload_saved_state()
-                snapshot = self.server.session.snapshot(0)
-                snapshot["storage_notice"] = notice
+                snapshot = self.server.session.change_storage(scope, version, upload)
         self.send(200, snapshot)
 
     def do_POST(self):
@@ -153,15 +142,11 @@ class Handler(BaseHTTPRequestHandler):
                 out = {"labels": archive.LABELS, "memory": archive.MEMORY}
             elif self.path == "/reset":
                 with self.server.records_lock:
-                    self.verify_storage(data.get("version"))
-                    notice = archive.change(data.get("scope"))
-                    session.reload_saved_state()
-                    out = session.snapshot(0)
-                    out["storage_notice"] = notice
+                    out = session.change_storage(data.get("scope"), data.get("version"))
             elif self.path == "/backup":
                 with TemporaryFile() as export:
                     with self.server.records_lock:
-                        self.verify_storage(data.get("version"))
+                        session.verify_storage(data.get("version"))
                         self.finish_rollback()
                         filename = archive.backup(export)
                     self.send_headers(200, "application/zip", export.tell(), filename)
@@ -183,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
                 if data.get("action") in ("start", "quit"):
                     with self.server.records_lock:
                         if data.get("action") == "start" and session.phase == "ready":
-                            self.verify_storage(data.get("version", 0))
+                            session.verify_storage(data.get("version", 0))
                             self.finish_rollback()
                         session.action(data)
                 else:
@@ -216,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path == "/preview":
                         out = self.record_call(cleanup_preview)
                     else:
-                        self.verify_storage(data.get("version", 0))
+                        session.verify_storage(data.get("version", 0))
                         try:
                             removed = self.record_call(remove_reviewed, data.get("revision"), data.get("confirmation"))
                         finally:

@@ -16,7 +16,7 @@ class BodyState:
     MIN_MEMORY_AROUSAL_LOAD = 0.25  # 낮은 각성 상태에서도 꿈/기억 정리는 완전히 공짜가 아님
     MAX_WRITE_STIMULUS_LOAD = 3.00  # arousal/valence/surprise 합산 자극이 숫자 폭주로 번지지 않게 막는 물리 상한
 
-    # 추론 비용과 반감기(초)는 가상 몸의 초기 실험값입니다(#5·#6·#39).
+    # 추론 비용과 반감기(초)는 가상 몸의 초기 실험값입니다.
     # 느린 장비에서 같은 생각을 했다는 이유로 더 지치지 않도록 호출당 비용을 둡니다.
     REASONING_FATIGUE_COST = DEFAULTS["REASONING_FATIGUE_COST"]
     SLEEP_RECOVERY_HALF_LIFE = DEFAULTS["SLEEP_RECOVERY_HALF_LIFE"]
@@ -134,7 +134,7 @@ class BodyState:
         self._add_fatigue(self.REASONING_FATIGUE_COST)
 
     def update_social_need(self, now: float) -> None:
-        """깨어 있는 동안 쉬거나 일한 시간만큼 교류 필요도를 1에 가깝게 높입니다(#39·#42)."""
+        """깨어 있는 동안 쉬거나 일한 시간만큼 교류 필요도를 1에 가깝게 높입니다."""
         previous = self._social_updated_at
         self._social_updated_at = now
         if previous is None or self.asleep or now <= previous:

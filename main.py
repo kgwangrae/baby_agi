@@ -192,11 +192,10 @@ def main_loop(
         runtime_state.model_info = cortex.select_model(eye.enabled, choices=runtime_state.model_choices)
         runtime_state.model_label = cortex.model_label
         runtime_state.automatic_model = cortex.automatic_model
-        if choices is not None:
-            ui.report("model_done", choices)
         print(f"[System] 추론 모델 · {runtime_state.model_info}", flush=True)
 
-    refresh_model(ui.requested_model())
+    initial_choices = ui.requested_model()
+    refresh_model(initial_choices)
     scheduler = RestScheduler()
     owners, specs = experiment.controls(runtime_state.body_state, emotion_net, hippocampus, scheduler, cortex)
     experiment.apply(owners, specs, runtime_state.settings)
@@ -238,6 +237,14 @@ def main_loop(
         if kind not in {"cycle_start", "cycle_end", "digest_result", "command"}:
             ui.report(kind, value)
 
+    def publish_model(choices: dict[str, str] | None) -> None:
+        if choices is None:
+            report("state", _runtime_payload(eye, emotion_net, runtime_state))
+            return
+        # 다음 대화가 길어져도 재시작할 때 같은 선택으로 돌아오도록 먼저 저장한다.
+        report("state", _write_runtime_state(eye, emotion_net, runtime_state))
+        ui.report("model_done", choices)
+
     try:
         hippocampus.finish_archives_if_hot_empty()
     except Exception as error:
@@ -254,14 +261,13 @@ def main_loop(
     if recent_selection:
         numbers = ", ".join(map(str, recent_selection.omitted))
         ui.report("notice", f"첫 질문에서만 최근 대화 {numbers}번을 제외해요.")
-    report("state", _runtime_payload(eye, emotion_net, runtime_state))
-
-    # 재시작 전 공백은 회복으로 소급하지 않는다. 작업이 끝난 시각부터 다음 루프까지가
-    # 실제 휴식이다. 모델·기억·화면·도구 처리에 걸린 시간은 여기에 들어가지 않는다.
-    rest_started = time.monotonic()
-    runtime_state.body_state.update_social_need(rest_started)
-    next_save = rest_started
     try:
+        publish_model(initial_choices)
+        # 재시작 전 공백은 회복으로 소급하지 않는다. 작업이 끝난 시각부터 다음 루프까지가
+        # 실제 휴식이다. 모델·기억·화면·도구 처리에 걸린 시간은 여기에 들어가지 않는다.
+        rest_started = time.monotonic()
+        runtime_state.body_state.update_social_need(rest_started)
+        next_save = rest_started
         while True:
             now = time.monotonic()
             rest_seconds = _advance_rest(runtime_state, emotion_net, scheduler, now - rest_started, now)
@@ -269,7 +275,7 @@ def main_loop(
             choices = ui.requested_model()
             if choices is not None:
                 refresh_model(choices)
-                report("state", _runtime_payload(eye, emotion_net, runtime_state))
+                publish_model(choices)
             requested = ui.requested_settings()
             if requested is not None:
                 _change_settings(ui, runtime_state, eye, emotion_net, owners, specs, requested, report=report)

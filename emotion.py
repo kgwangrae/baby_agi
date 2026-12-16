@@ -48,7 +48,7 @@ class EmotionEngine:
 
     # 휴식 반감기(초): 호출 횟수가 아니라 실제로 쉰 시간에 따라 진정됩니다.
     # 긍정 정서가 더 오래 남고, 기분이 순간 정서보다 천천히 변하는 기존 방향을
-    # 유지한 초기 실험값입니다. 인간의 생리학적 측정값은 아닙니다(#5·#39).
+    # 유지한 초기 실험값입니다. 인간의 생리학적 측정값은 아닙니다.
     AROUSAL_RECOVERY_HALF_LIFE = 180.0
     POSITIVE_VALENCE_HALF_LIFE = DEFAULTS["POSITIVE_VALENCE_HALF_LIFE"]
     NEGATIVE_VALENCE_HALF_LIFE = 180.0
@@ -62,7 +62,7 @@ class EmotionEngine:
     LEARNING_THRESHOLD = DEFAULTS["LEARNING_THRESHOLD"]
     EKMAN_THRESHOLD = 0.7
     SURPRISE_ENCODING_GAIN = DEFAULTS["SURPRISE_ENCODING_GAIN"]  # 놀람으로 인한 학습 각인력을 높입니다. (0.2 -> 0.35)
-    # 두 입력 모두 이번 말을 포함한다. 회상을 빼고 읽은 쪽의 비중은 #16에서 비교한 시험값이다.
+    # 두 입력 모두 이번 말을 포함한다. 회상을 빼고 읽은 쪽의 비중은 두 방식의 차이를 비교하기 위한 초기 실험값이다.
     CURRENT_VIEW_WEIGHT = DEFAULTS["CURRENT_VIEW_WEIGHT"]
     SIMILAR_EMOTION_COUNT = DEFAULTS["SIMILAR_EMOTION_COUNT"]
     CHROMA_RETRY_COUNT = 3

@@ -178,70 +178,57 @@ class ModelProfileTests(unittest.TestCase):
             ask(engine)
             note = engine.select_model(True)
             self.assertEqual(engine.model_name, profiles.MODELS[7])
-            self.assertIn("선택한 모델 없음", engine.model_label)
-            self.assertIn("thinker:latest", note)
+            self.assertIn("선택한 모델 미설치", engine.model_label)
+            self.assertIn("기본 설정", note)
             self.assertTrue(engine.automatic_model)
             ask(engine)
         self.assertEqual([body["model"] for body in sent], ["thinker:latest"] * 2 + [profiles.MODELS[7]] * 2)
         self.assertEqual([body.get("think") for body in sent], [False, False, None, None])
 
-    def test_catalog_separates_screen_states_and_limits_downloads_to_recommended_tags(self):
+    def test_catalog_limits_downloads_to_known_tags_and_keeps_local_names(self):
         pc = profiles.Profile("RTX 5070 · VRAM 12GB", 7, 14, "nvidia")
-        exaone, e4b = (item.tag for item in profiles.CHOICES["nvidia"]["on"][1:])
-        moe = profiles.CHOICES["nvidia"]["off"][1].tag
-        # 설치 목록의 표기가 달라도 같은 모델로 보고, 로컬 GGUF가 아닌 항목은 선택지에 넣지 않는다.
+        exaone = "exaone3.5:7.8b-instruct-q4_K_M"
         listed = {profiles.MODELS[7]: True, exaone.upper(): True, "baby-x:latest": True, "cloud:latest": False}
         slots = profiles.catalog(pc, listed)["slots"]
         on = {item["tag"]: item for item in slots["on"]["recommended"]}
-        self.assertEqual([item["name"] for item in slots["on"]["recommended"][:3]], ["", exaone.upper(), e4b])
-        self.assertEqual((on[exaone]["installed"], on[exaone]["download"]), (True, False))
-        self.assertEqual((on[e4b]["installed"], on[e4b]["download"], on[e4b]["gb"]), (False, True, 6.6))
-        self.assertEqual((on[moe]["blocked"], on[moe]["download"]), ("화면 관찰을 끄고 사용", False))
+        self.assertEqual((on[exaone]["name"], on[exaone]["download"]), (exaone.upper(), False))
+        self.assertTrue(on[exaone]["experimental"])
         self.assertEqual([item["name"] for item in slots["on"]["installed"]], ["baby-x:latest"])
-        default, first_moe = slots["off"]["recommended"][:2]
-        # 없는 기본 모델은 더 작은 설치본으로 대신하므로 선택만으로 받지 않는다.
+        default = slots["off"]["recommended"][0]
         self.assertEqual((default["label"], default["installed"], default["download"]),
                          ("Qwen2.5 14B · 기본", False, False))
-        self.assertEqual((first_moe["tag"], first_moe["download"], first_moe["blocked"]), (moe, True, ""))
-        self.assertEqual([item["label"] for item in slots["off"]["installed"]],
-                         ["EXAONE 3.5 7.8B", "baby-x:latest", "Qwen2.5 7B"])
-        with self.assertRaisesRegex(ValueError, "끌 때"):
-            profiles.choice_target(pc, "on", moe)
-        self.assertEqual(profiles.choice_target(pc, "off", moe.upper()), (moe, True))
-        self.assertEqual(profiles.choice_target(pc, "on", "baby-x:latest"), ("baby-x:latest", False))
+        self.assertEqual(profiles.choice_target(pc, exaone.upper()), (exaone, True))
+        self.assertEqual(profiles.choice_target(pc, "baby-x:latest"), ("baby-x:latest", False))
         plain = profiles.Profile("장비 미확인", 7, 7)
         self.assertEqual(len(profiles.catalog(plain, listed)["slots"]["on"]["recommended"]), 1)
-        self.assertEqual(profiles.choice_target(plain, "off", moe), (moe, False))
+        self.assertEqual(profiles.choice_target(plain, exaone), (exaone, False))
         with patch.object(profiles, "detect", return_value=pc):
             self.assertEqual(profiles.preparation_targets(["off"])[1], [profiles.MODELS[14]])
 
-    def test_one_list_per_device_kind_marks_the_default_of_each_memory_size(self):
-        def shown(profile, slot):
-            return [(item["label"], item["name"] == "", bool(item["blocked"]), item["note"])
-                    for item in profiles.catalog(profile, {})["slots"][slot]["recommended"]]
+    def test_default_and_size_warning_follow_device_without_limiting_comparison(self):
+        for pc in (profiles.Profile("RTX 5070", 7, 14, "nvidia"), profiles.Profile("RTX 5090", 14, 32, "nvidia"),
+                   profiles.Profile("M4 Pro", 7, 14, "apple"), profiles.Profile("Studio", 32, 32, "apple")):
+            for slot, group in profiles.catalog(pc, {})["slots"].items():
+                with self.subTest(device=pc.device, slot=slot):
+                    items = group["recommended"]
+                    default = pc.target(slot == "on")
+                    self.assertEqual([x["tag"] for x in items if not x["name"]], [profiles.MODELS[default]])
+                    self.assertCountEqual([x["tag"] for x in items], [x.tag for x in profiles.CHOICES])
+                    large = next(x for x in items if x["tag"] == profiles.MODELS[32])
+                    self.assertEqual(large["large"], default < 32)
+                    self.assertFalse(large["experimental"])
+                    self.assertEqual(large["download"], default < 32)
+                    self.assertTrue(next(x["download"] for x in items if "26B-A4B" in x["label"]))
 
-        note = "통합 메모리 36GB 이상에서 권장"
-        small = [("EXAONE 3.5 7.8B", False, False, ""), ("Gemma 4 E4B", False, False, "")]
-        middle = [("Gemma 4 12B", False, False, ""), ("Qwen3 14B", False, False, "")]
-        laptop = profiles.Profile("Apple M4 Pro · 통합 메모리 24GB", 7, 14, "apple")
-        self.assertEqual(shown(laptop, "on"), [
-            ("Qwen2.5 7B · 기본", True, False, ""), *small, ("Qwen2.5 32B", False, False, note)])
-        self.assertEqual(shown(laptop, "off"), [
-            ("Qwen2.5 14B · 기본", True, False, ""), *middle, ("Qwen2.5 32B", False, False, note)])
-        # 기본 모델이 목록에 없으면 맨 위에 더하고, 목록 안에 있으면 제자리에서 안내 없이 기본으로 둔다.
-        self.assertEqual(shown(profiles.Profile("Mac 32GB", 14, 14, "apple"), "on"), [
-            ("Qwen2.5 14B · 기본", True, False, ""), ("Qwen2.5 7B", False, False, ""), *small,
-            ("Qwen2.5 32B", False, False, note)])
-        studio = profiles.Profile("Mac Studio 128GB", 32, 32, "apple")
-        self.assertEqual(shown(studio, "off"), [
-            ("Qwen2.5 14B", False, False, ""), *middle, ("Qwen2.5 32B · 기본", True, False, "")])
-        self.assertEqual(profiles.choice_target(studio, "on", profiles.MODELS[7].upper()), (profiles.MODELS[7], True))
-        moe = [("Gemma 4 26B-A4B (MoE)", False, True, ""), ("Qwen3 30B-A3B (MoE)", False, True, "")]
-        card = profiles.Profile("RTX 5090 · VRAM 32GB", 14, 32, "nvidia")
-        self.assertEqual(shown(card, "on"), [
-            ("Qwen2.5 14B · 기본", True, False, ""), ("Qwen2.5 7B", False, False, ""), *small, *moe])
-        self.assertEqual([item[0] for item in shown(card, "off")], [
-            "Qwen2.5 32B · 기본", "Qwen2.5 14B", "Gemma 4 26B-A4B (MoE)", "Qwen3 30B-A3B (MoE)"])
+    def test_restored_model_must_still_be_local_and_support_chat(self):
+        for info in [{"capabilities": ["completion"], "remote_host": "example.org"}, {"capabilities": ["embedding"]}]:
+            with patch("urllib.request.urlopen", return_value=io.StringIO(json.dumps(info))), \
+                    patch.object(profiles, "detect", return_value=profiles.Profile("PC", 7, 14)), \
+                    patch.object(profiles, "installed_models", return_value={profiles.MODELS[7].lower()}):
+                engine = ReasoningEngine()
+                engine.select_model(True, choices={"on": "old:latest"})
+                self.assertEqual(engine.model_name, profiles.MODELS[7])
+                self.assertIn("확인 실패", engine.model_label)
 
     def test_show_reports_capabilities_and_distinguishes_a_missing_model(self):
         import urllib.error
@@ -249,6 +236,9 @@ class ModelProfileTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=io.StringIO('{"capabilities":["completion","thinking"]}')) as call:
             self.assertEqual(profiles.capabilities("http://localhost", "custom"), {"completion", "thinking"})
             self.assertEqual(json.loads(call.call_args.args[0].data), {"model": "custom"})
+        levels = {"capabilities": ["completion", "thinking"], "thinking": {"values": ["low", "high"]}}
+        with patch("urllib.request.urlopen", return_value=io.StringIO(json.dumps(levels))):
+            self.assertNotIn("thinking", profiles.capabilities("http://localhost", "levels"))
         missing = urllib.error.HTTPError("http://localhost/api/show", 404, "Not Found", None, None)
         with patch("urllib.request.urlopen", side_effect=missing), self.assertRaises(LookupError):
             profiles.capabilities("http://localhost", "custom")

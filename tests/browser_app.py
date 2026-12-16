@@ -94,6 +94,7 @@ class StorageScreenTests(LocalWindow):
 
         parts = [dict(name=f"qwen-0000{i}-of-00002.gguf", mimeType="application/octet-stream",
                       buffer=b"GGUF" + bytes([i]) * 48) for i in (2, 1)]
+        page.click("#modelPanel summary")
         choice = page.locator("#modelChoice")
         with patch("web.gguf.request", side_effect=respond):
             # 시작 전에는 ‘시작할 때 화면 관찰 켜기’를 따른다. 꺼 둔 상태이므로 끌 때 쓸 모델을 고른다.
@@ -123,8 +124,9 @@ class StorageScreenTests(LocalWindow):
             self.assertEqual(set(requests[0]["files"]), {part["name"] for part in parts})
             self.assertEqual(self.session.requested_model(), {"on": "", "off": "baby-qwen:latest"})
             page.reload()
-            if not choice.is_visible():
+            if not page.locator("#modelPanel").is_visible():
                 page.click("#inspect")
+            page.click("#modelPanel summary")
             expect(choice).to_have_value("baby-qwen:latest")
             page.select_option("#modelChoice", "+")
             page.click("#applyModel")
@@ -300,6 +302,7 @@ class BrowserAppTests(LocalWindow):
         with patch("model_profiles.missing_models", side_effect=lambda slots: ("http://localhost", [
             name for name in expected if name not in installed
         ])), patch("model_profiles.pull_model", side_effect=pull) as download:
+            page.click("#modelPanel summary")
             page.click("#prepareModel")
             expect(page.locator("#detail")).to_contain_text(expected[0])
             page.press("#dialog", "Escape")
@@ -319,20 +322,23 @@ class BrowserAppTests(LocalWindow):
 
     def test_models_are_chosen_per_screen_state_with_install_status_and_confirmed_download(self):
         page = self.page
-        exaone = model_profiles.CHOICES["nvidia"]["on"][1].tag
-        moe = model_profiles.CHOICES["nvidia"]["off"][1].tag
+        exaone = "exaone3.5:7.8b-instruct-q4_K_M"
+        moe = "gemma4:26b-a4b-it-q4_K_M"
         small = model_profiles.MODELS[7]
         body = dict(asleep=False, sleep_source="")
         self.session.report("state", dict(body_state=body, eyes_enabled=True, model_info="Qwen2.5 7B",
                                           model_label="Qwen2.5 7B"))
         page.click("#inspect")
         page.click('[data-view="status"]')
+        page.click("#modelPanel summary")
         choice, apply = page.locator("#modelChoice"), page.locator("#applyModel")
         expect(page.locator("#modelSlot")).to_have_value("on")
-        expect(choice.locator("option").first).to_have_text("Qwen2.5 7B · 기본 · 4.7GB · 설치됨")
-        blocked = choice.locator(f'option[value="{moe}"]')
-        expect(blocked).to_have_text("Gemma 4 26B-A4B (MoE) · 18.0GB · 화면 관찰을 끄고 사용")
-        expect(blocked).to_be_disabled()
+        expect(choice.locator("option").first).to_have_text("Qwen2.5 7B · 기본")
+        expect(choice.locator(f'option[value="{moe}"]')).to_be_enabled()
+        page.select_option("#modelChoice", model_profiles.MODELS[32])
+        expect(page.locator("#modelHint")).to_contain_text("RAM")
+        expect(page.locator("#modelHint")).not_to_contain_text("도구 호출")
+        page.select_option("#modelChoice", "")
         expect(apply).to_be_disabled()
         downloads = []
 
@@ -343,9 +349,12 @@ class BrowserAppTests(LocalWindow):
         with patch("model_profiles.pull_model", side_effect=pull):
             # 키보드로 골라도 고르는 것만으로는 받지 않고, 받기 전에 대상과 용량을 확인한다.
             choice.focus()
-            page.keyboard.press("ArrowDown")
+            for _ in range(3):
+                page.keyboard.press("ArrowDown")
             expect(choice).to_have_value(exaone)
-            expect(apply).to_have_text("다운로드 후 적용 (4.8GB)")
+            expect(page.locator("#modelHint")).to_contain_text("도구 호출")
+            expect(apply).to_have_text("다운로드 후 적용")
+            expect(page.locator("#modelMeta")).to_contain_text("4.8GB")
             page.click("#applyModel")
             expect(page.locator("#detail")).to_contain_text("EXAONE 3.5 7.8B · 4.8GB")
             expect(page.locator("#detail")).to_contain_text("켤 때")
@@ -363,31 +372,33 @@ class BrowserAppTests(LocalWindow):
         self.assertEqual(self.session.requested_model(), {"on": exaone, "off": ""})
         expect(apply).to_be_disabled()
         self.session.report("model_done", {"on": exaone, "off": ""})
-        expect(choice.locator("option:checked")).to_have_text("EXAONE 3.5 7.8B · 4.8GB · 설치됨")
+        expect(choice.locator("option:checked")).to_have_text("EXAONE 3.5 7.8B")
+        expect(page.locator("#modelMeta")).to_contain_text("설치됨")
         expect(apply).to_have_text("적용")
         expect(apply).to_be_disabled()
 
         page.select_option("#modelSlot", "off")
         expect(choice).to_have_value("")
-        expect(choice.locator("option").first).to_have_text("Qwen2.5 14B · 기본 · 9.0GB · 설치됨")
+        expect(choice.locator("option").first).to_have_text("Qwen2.5 14B · 기본")
         expect(choice.locator(f'option[value="{moe}"]')).to_be_enabled()
-        expect(choice.locator('optgroup[label="그 밖에 설치된 모델"] option')).to_have_text(
-            ["EXAONE 3.5 7.8B", "Qwen2.5 7B"])
+        expect(choice.locator(f'option[value="{exaone}"]')).to_have_text("EXAONE 3.5 7.8B")
         page.select_option("#modelChoice", moe)
-        expect(apply).to_have_text("다운로드 후 적용 (18.0GB)")
+        expect(apply).to_have_text("다운로드 후 적용")
+        expect(page.locator("#modelMeta")).to_contain_text("18.0GB")
         expect(page.locator("#modelHint")).to_contain_text("RAM")
         # 좁은 창에서도 긴 항목이 화면 밖으로 넘치지 않는다.
         box = choice.bounding_box()
         self.assertLessEqual(box["x"] + box["width"], 390)
-        # 목록을 읽은 뒤 지워진 모델은 그 자리에서 알리고, 다시 확인하면 선택지에서 빠진다.
+        # 목록을 읽은 뒤 지워진 비교 모델은 다시 확인하면 다운로드 대상으로 돌아간다.
         page.select_option("#modelChoice", small)
         self.tags.remove(small)
         page.click("#applyModel")
         expect(page.locator("#modelHint")).to_contain_text("목록을 다시 확인")
         self.assertIsNone(self.session.requested_model())
         page.click("#reloadModels")
-        expect(choice.locator(f'option[value="{small}"]')).to_have_count(0)
-        expect(choice).to_have_value("")
+        expect(choice.locator(f'option[value="{small}"]')).to_contain_text("미설치")
+        expect(apply).to_have_text("다운로드 후 적용")
+        expect(page.locator("#modelMeta")).to_contain_text("4.7GB")
         expect(page.locator("#modelHint")).to_be_hidden()
 
     def test_mac_list_explains_the_large_model_and_shows_a_carried_choice_as_the_default(self):
@@ -397,27 +408,26 @@ class BrowserAppTests(LocalWindow):
                                           model_info="Qwen2.5 7B", model_label="Qwen2.5 7B"))
         page.click("#inspect")
         page.click('[data-view="status"]')
+        page.click("#modelPanel summary")
         choice, hint = page.locator("#modelChoice"), page.locator("#modelHint")
-        listed = choice.locator('optgroup[label="추천 모델"] option')
-        expect(listed).to_have_count(5)
+        listed = choice.locator('optgroup[label="기본 및 비교 모델"] option')
+        expect(listed).to_have_count(len(model_profiles.CHOICES))
         # 다른 장비에서 가져온 선택이 이 장비의 기본 모델과 같으면 없는 모델로 보이지 않는다.
         self.session.profile = model_profiles.Profile("Apple M4 Pro · 통합 메모리 24GB", 7, 14, "apple")
         self.session.choose_model("on", small)
         expect(page.locator("#modelInstallNote")).to_contain_text("켤 때 Qwen2.5 7B")
         self.session.report("model_done", {"on": small, "off": ""})
-        expect(listed).to_have_text([
-            "Qwen2.5 7B · 기본 · 4.7GB · 설치됨", "EXAONE 3.5 7.8B · 4.8GB · 미설치",
-            "Gemma 4 E4B · 6.6GB · 미설치", "Qwen2.5 32B · 19.9GB · 미설치"])
+        expect(listed.first).to_have_text("Qwen2.5 7B · 기본")
         expect(choice).to_have_value("")
+        expect(page.locator("#applyModel")).to_have_text("기본값 적용")
         expect(choice.locator('option:has-text("설치 목록에 없음")')).to_have_count(0)
         expect(hint).to_be_hidden()
         page.select_option("#modelChoice", large)
-        expect(hint).to_have_text("통합 메모리 36GB 이상에서 권장")
-        expect(page.locator("#applyModel")).to_have_text("다운로드 후 적용 (19.9GB)")
+        expect(hint).to_contain_text("통합 메모리")
+        expect(page.locator("#applyModel")).to_have_text("다운로드 후 적용")
+        expect(page.locator("#modelMeta")).to_contain_text("19.9GB")
         page.select_option("#modelSlot", "off")
-        expect(listed).to_have_text([
-            "Qwen2.5 14B · 기본 · 9.0GB · 설치됨", "Gemma 4 12B · 8.0GB · 미설치",
-            "Qwen3 14B · 9.3GB · 미설치", "Qwen2.5 32B · 19.9GB · 미설치"])
+        expect(listed.first).to_have_text("Qwen2.5 14B · 기본")
         expect(hint).to_be_hidden()
 
     def test_download_matches_the_saved_file_and_recovers_after_failure(self):

@@ -403,6 +403,21 @@ class ReasoningOutputTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
             self.assertEqual(engine.compress_memories("장부 기록", fallback_text="원본"), "")
 
+    def test_summary_never_drops_a_unit_to_make_text_valid(self):
+        engine = ReasoningEngine()
+        with patch("urllib.request.urlopen") as request:
+            self.assertEqual(engine.compress_memories("기준액은 1億원으로 고쳤다."), "")
+            request.assert_not_called()
+        for content, expected in (
+            ("기준액은 1億원으로 고쳤다.", ""),
+            ("기준액은 1억원으로 고쳤다.", "기준액은 1억원으로 고쳤다."),
+            ("코드文件에 기준액을 남겼다.", "코드 파일에 기준액을 남겼다."),
+        ):
+            reply = dict(done=True, message={"content": content})
+            response = io.BytesIO(json.dumps(reply).encode())
+            with self.subTest(content=content), patch("urllib.request.urlopen", return_value=response):
+                self.assertEqual(engine.compress_memories("장부 기록"), expected)
+
     def test_repaired_reply_cannot_acknowledge_a_tool_result(self):
         engine = ReasoningEngine()
         payload = json.dumps({

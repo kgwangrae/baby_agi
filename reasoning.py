@@ -28,6 +28,7 @@ from tools import (
     parse_emotion_prediction,
     parse_json_object,
     remove_forbidden_han,
+    repair_forbidden_han_leaks,
 )
 
 
@@ -254,7 +255,7 @@ class ReasoningEngine:
         local = self._choices["on" if eyes else "off"] if server else ""
         other = self._choices["off" if eyes else "on"] if server else ""
         turn = "끄면" if eyes else "켜면"
-        missing = ""
+        fallback_reason = ""
         think_off = False
         if local:
             try:
@@ -262,9 +263,9 @@ class ReasoningEngine:
                 think_off = "thinking" in model_profiles.capabilities(server, local)
             except LookupError:
                 # 지운 모델을 계속 요청하면 모든 추론이 실패한다. 선택은 남겨 두어 다시 설치하면 쓴다.
-                missing, local = local, ""
+                fallback_reason, local = "선택한 모델 미설치", ""
             except (OSError, http.client.HTTPException, ValueError):
-                pass  # 조회만 실패했다면 고른 모델을 그대로 요청한다.
+                fallback_reason, local = "선택한 모델 확인 실패", ""
         name = local or self._fixed_model or self.model_name
         if local:
             self.model_label = model_profiles.short_name(local) + " · 직접 선택"
@@ -289,10 +290,10 @@ class ReasoningEngine:
         else:
             name, self.model_label, note = model_profiles.select(
                 self._profile, eyes, server, current=self.model_name, other_choice=other)
-        if missing:
-            self.model_label += " · 선택한 모델 없음"
-            note += (f"\n선택한 모델({missing})이 설치 목록에 없어 기본 모델을 사용합니다."
-                     "\n상태에서 다시 받거나 다른 모델을 고르세요.")
+        if fallback_reason:
+            self.model_label += " · " + fallback_reason
+            requested = self._choices["on" if eyes else "off"]
+            note += f"\n{fallback_reason}({requested}) · 기본 설정으로 전환했습니다. 상태에서 설치 목록을 확인하세요."
         if model_profiles.installed_name(name) != model_profiles.installed_name(self.model_name):
             warning = self.release_model()
             if warning:
@@ -1048,16 +1049,16 @@ class ReasoningEngine:
         review_perspective: str | None = None, max_chars: int | None = None,
     ) -> str:
         """기억 소화(Consolidation)를 위한 전용 추론 메서드입니다."""
-        raw_model_text = normalize_model_punctuation(str(text or "").strip())
-        raw_fallback_source = normalize_model_punctuation(str(fallback_text or text or "").strip())
-        model_text = remove_forbidden_han(raw_model_text).strip()
-        fallback_source = remove_forbidden_han(raw_fallback_source).strip()
+        # ‘1億원’에서 한 글자만 지워도 금액이 바뀝니다. 뜻을 보존해 치환할 수 없으면 원본을 남깁니다.
+        model_text = repair_forbidden_han_leaks(str(text or "").strip())
+        fallback_source = repair_forbidden_han_leaks(str(fallback_text or text or "").strip())
 
         if not model_text and not fallback_source:
             return ""
 
-        if has_forbidden_han(raw_model_text) or has_forbidden_han(raw_fallback_source):
-            print("[System / INFO] memory compression source repaired: unsupported Han was removed or translated.")
+        if has_forbidden_han(model_text) or has_forbidden_han(fallback_source):
+            print("[System / WARN] memory compression canceled: source contains unsupported Han characters.")
+            return ""
 
         if self.body_state is not None:
             self.body_state.on_reasoning_call()
@@ -1121,11 +1122,11 @@ class ReasoningEngine:
                 raise ValueError("Memory compression output ended before completion.")
 
             compressed = response_data.get("message", {}).get("content", "").strip()
-            compressed = self._sanitize_model_text(self._strip_transport_artifacts(compressed)).strip()
-
+            compressed = repair_forbidden_han_leaks(self._strip_transport_artifacts(compressed))
             if has_forbidden_han(compressed):
                 print("[System / WARN] memory compression canceled: output still contains forbidden Han characters after cleanup.")
                 return ""
+            compressed = self._sanitize_model_text(compressed)
 
             if len(compressed) < self.MIN_COMPRESSED_MEMORY_CHARS:
                 print("[System / WARN] memory compression canceled: output is too short.")

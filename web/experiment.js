@@ -157,7 +157,7 @@ function renderSettings(data) {
   if (saved.length) {
     const more = saved.length > 1 ? ` 외 ${saved.length - 1}개` : "";
     preview.querySelector("summary").textContent = `시작 시 적용 · ${saved[0]}${more}`;
-    preview.querySelector("p").textContent = [...saved.slice(1), "시작 후 실험 탭에서 바꿀 수 있어요."].join("\n");
+    preview.querySelector("p").textContent = [...saved.slice(1), "모델은 상태 탭에서, 실험 설정은 시작 후 실험 탭에서 바꿀 수 있어요."].join("\n");
   }
   if (!ready) return;
   const editing = inputs.size && !sameSettings(draftSettings(), baseSettings);

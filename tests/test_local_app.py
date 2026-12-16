@@ -1075,6 +1075,33 @@ class LocalAppTests(unittest.TestCase):
         self.assertIsNone(self.session.requested_model())
         self.assertIn("32B 설치 실패", self.session.install_note)
 
+    def test_restore_replaces_pending_model_choices_only_with_runtime(self):
+        from web import archive
+
+        original = {"on": "", "off": "original:latest"}
+        Path(archive.STATE).write_text(json.dumps({"model_choices": original}), encoding="utf-8")
+        self.session.reload_saved_state()
+        backup = BytesIO()
+        archive.backup(backup)
+        version = self.session.state_version
+        self.session.choose_model("off")
+        pending = {"on": "", "off": ""}
+        self.assertEqual(self.session.snapshot(0, version)["saved_conditions"], [])
+        with self.assertRaisesRegex(ValueError, "달라졌어요"):
+            self.session.change_storage("runtime", version)
+        self.session.change_storage("settings", self.session.state_version)
+        self.assertEqual(self.session.requested_model(), pending)
+        with patch.object(self.session, "installing", True), self.assertRaisesRegex(ValueError, "모델 준비"):
+            self.session.change_storage("runtime", self.session.state_version)
+        with patch.object(archive, "change", side_effect=OSError()), self.assertRaises(OSError):
+            self.session.change_storage("experiment", self.session.state_version)
+        self.assertEqual(self.session.requested_model(), pending)
+        restored = self.session.change_storage("experiment", self.session.state_version, backup)
+        self.assertFalse(restored["model_pending"])
+        self.assertEqual(restored["model_choices"], original)
+        reset = self.session.change_storage("runtime", self.session.state_version)
+        self.assertEqual(reset["model_choices"], pending)
+
     def test_screen_specific_model_choice_applies_between_turns_and_survives_restart(self):
         import model_profiles
         from web import gguf
@@ -1090,11 +1117,16 @@ class LocalAppTests(unittest.TestCase):
                 seen.append(session.state["model_info"].splitlines()[0])
                 steps.pop(0)()
 
+            def report(kind, value):
+                if kind == "model_done":
+                    self.assertEqual(main.RuntimeState.load().model_choices, value)
+                Session.report(session, kind, value)
+
             session.action(dict(action="start", id="start", observe=False))
             session.report("state", {"body_state": {}, "eyes_enabled": False})
             for i, command in enumerate(commands):
                 session.action(dict(action="send", id=str(i), text=command))
-            with patch.object(session, "wait", side_effect=idle):
+            with patch.object(session, "wait", side_effect=idle), patch.object(session, "report", side_effect=report):
                 main.main_loop(ui=session, eyes_enabled=False, interval_sec=0)
 
         modules = {"chromadb": Mock(), "sentence_transformers": Mock()}
@@ -1104,7 +1136,16 @@ class LocalAppTests(unittest.TestCase):
 
             engine = Mock(arousal=0.0, valence=0.0, mood=0.0)
             engine.to_prompt_token.return_value = ""
-            with patch.dict("os.environ", AGI_OLLAMA_MODEL="", AGI_OLLAMA_CHAT_URL=model_profiles.CHAT_URL),                     patch.object(main, "EmotionEngine", return_value=engine), patch.object(main, "MemoryManager"),                     patch.object(model_profiles, "detect", return_value=model_profiles.Profile("PC", 7, 14)),                     patch.object(model_profiles, "installed_models", return_value={model_profiles.MODELS[7].lower()}),                     patch.object(model_profiles, "capabilities", return_value={"completion"}),                     patch.object(gguf, "models", return_value={tag: True}),                     patch.object(gguf, "request", return_value={"capabilities": ["completion"]}):
+            with (
+                patch.dict("os.environ", AGI_OLLAMA_MODEL="", AGI_OLLAMA_CHAT_URL=model_profiles.CHAT_URL),
+                patch.object(main, "EmotionEngine", return_value=engine),
+                patch.object(main, "MemoryManager"),
+                patch.object(model_profiles, "detect", return_value=model_profiles.Profile("PC", 7, 14)),
+                patch.object(model_profiles, "installed_models", return_value={model_profiles.MODELS[7].lower()}),
+                patch.object(model_profiles, "capabilities", return_value={"completion"}),
+                patch.object(gguf, "models", return_value={tag: True}),
+                patch.object(gguf, "request", return_value={"capabilities": ["completion"]}),
+            ):
                 run(self.session, ["/상태", "/상태"], lambda: self.session.choose_model("off", tag))
                 self.assertEqual(seen, [model_profiles.MODELS[7], tag])
                 self.assertIsNone(self.session.requested_model())
@@ -1116,7 +1157,25 @@ class LocalAppTests(unittest.TestCase):
                 run(restarted, ["/상태", "/화면 켜기"], lambda: None)
                 self.assertEqual(seen, [tag, model_profiles.MODELS[7]])
                 self.assertIn("끄면 " + tag, restarted.state["model_info"])
-        self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": tag})
+                self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": tag})
+
+                # 작업을 마치기 전에 종료를 요청해도 이미 접수한 기본 모델 복귀는 반영한다.
+                final = Session()
+
+                def reset_then_quit():
+                    final.choose_model("off")
+                    final.action(dict(action="quit", id="quit"))
+
+                run(final, ["/상태"], reset_then_quit)
+                self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": ""})
+
+                # 시작 전 선택을 저장하지 못했으면 적용 완료로 알리지 않는다.
+                failed = Session()
+                failed.choose_model("off", tag)
+                with patch.object(main, "_write_runtime_state", side_effect=OSError()), self.assertRaises(OSError):
+                    run(failed, [], lambda: None)
+                self.assertTrue(failed.model_pending)
+                self.assertEqual(Session().model_choices, {"on": "", "off": ""})
 
     def test_app_commands_reach_the_main_loop_and_survive_restart(self):
         # 모델과 DB만 대체하고 실제 명령 처리·상태 저장·다시 읽기를 거친다.

@@ -413,6 +413,24 @@ class LoadingIntegrationTests(unittest.TestCase):
                     manager.cold_storage.upsert.assert_not_called()
                     manager.hot_storage.delete.assert_not_called()
 
+    def test_archive_skips_ambiguous_units_without_blocking_other_records(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(encoder=Mock())
+        manager.hot_storage, manager.cold_storage = Mock(), Mock()
+        cortex = Mock()
+        cortex.compress_memories.return_value = "기준액은 1원으로 신고했다."
+        documents = ["기준액은 1億원이다.", "신고 단위는 원이다."]
+        rows = [("a", documents[0], {}), ("b", documents[1], {})]
+        self.assertEqual(manager._archive_hot_memories(rows, cortex), 1)
+        manager.hot_storage.delete.assert_called_once_with(ids=["b"])
+        self.assertEqual(manager.cold_storage.upsert.call_args.kwargs["documents"], documents[1:])
+        # 사본에서 두 기록을 직접 지정했다면 한쪽만 빠진 채로 요약하지 않는다.
+        summary, _, _ = manager._consolidate_memories(documents, [{}, {}], cortex, source_ids=["a", "b"])
+        self.assertFalse(summary)
+        cortex.compress_memories.assert_not_called()
+
     def test_archive_keeps_record_times_and_resumes_only_the_interrupted_move(self):
         with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
             memory = load_module("memory")
@@ -524,6 +542,7 @@ class LoadingIntegrationTests(unittest.TestCase):
 
         ui = Mock()
         ui.requested_settings.return_value = None
+        ui.requested_model.return_value = None
         ui.get_and_clear.side_effect = ["마지막 입력", None]
         with (
             patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "off"}),

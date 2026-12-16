@@ -157,7 +157,7 @@ The underlying claim is simple: language itself can be treated as a human-facing
 
 * **Non-Invasive Interaction:** The emotion engine never directly touches the reasoning model's weights. It communicates through clear linguistic tokens that humans can understand.
 * **Readable state.** For example, `FEAR (STARTLED)` is a label assigned by the emotion engine. If Baby seems reluctant to write, check the activity log to see whether it proposed the write and whether the program stopped it.
-* **Local Hardware Optimization:** Unlike real-time weight updates, text-based token passing costs almost nothing. This lets the system run complex multi-layer logic comfortably on local hardware such as an MBP M4 Pro, without adding noticeable latency.
+* **Local inference costs:** Passing memories and body state as text lets Baby use new experiences without retraining the model. Longer inputs and repeated calls still increase response time.
 
 
 ### Model selection by device and screen observation
@@ -171,24 +171,18 @@ The underlying claim is simple: language itself can be treated as a human-facing
 | Mac Studio 36 GB or RTX 5090 32 GB | 14B | 32B |
 | Mac Studio 48 GB or more | 32B | 32B |
 
-- [Presets](model_profiles.py) use total Apple unified memory or the memory of one NVIDIA GPU. Unknown devices default to 7B. If long conversations or other apps leave too little memory, pin a model such as `AGI_OLLAMA_MODEL=qwen2.5:7b-instruct-q4_K_M`. A separate inference server uses your explicit choice or 7B.
-- With Ollama running, open **상태 → 추론 모델 준비** to see which reasoning models this device needs, then select **다운로드** to install them. After installation, Baby picks a model for the current settings before the next task. Check the model name beside the chat heading.
-  - If you run `python prepare_models.py reasoning` in a terminal while automatic selection is active, select **상태 → 설치 확인 후 적용** or enter `/모델 확인`.
-  - Turning off observation releases the vision model. Other clients sharing Ollama may have to reload a reasoning model after Baby switches sizes.
-- **To compare other models**, open **상태 → 추론 모델 선택**, choose a model for screen observation **켤 때** (on) and **끌 때** (off) separately, and select **적용**. Baby switches after the current task, and the choice carries over to the next run. Applying the **기본** entry returns that state to the automatic selection in the table above.
-  - Each entry shows its download size and whether it is installed. For a recommended model that is not installed, select **다운로드 후 적용**, confirm the model and size, and Baby downloads it. Download default models from **추론 모델 준비**.
-  - On NVIDIA cards and Apple Silicon Macs, the list also offers candidates to compare against the default Qwen2.5. The list is the same regardless of memory size, and the model that the table above assigns to this device is marked **기본** (default). If the default model is not in the list, it appears separately at the top. Compare Korean tone and JSON output yourself with the same questions, and check each model's license before downloading.
+- **First run** — Start Ollama and open **상태 → 추론 모델 선택 → 추론 모델 준비** to download missing defaults. If you installed them separately with `python prepare_models.py reasoning` while automatic selection was active, select **설치 확인 후 적용** or enter `/모델 확인`.
+- **Switch models** — Under **화면 관찰**, choose **켤 때** (on) or **끌 때** (off), pick a model, and select **적용**. Baby applies the choice at startup or after the current task finishes and saves it in `runtime_state.json` in the working directory. Select **기본** to reset just that setting. If you set `AGI_OLLAMA_MODEL`, it becomes the default. A separate inference server uses your explicit choice or 7B.
+- **Compare observation on and off** — Keep the model the same for both settings. Open **활동 보기** to check which model Baby actually requested. If a model is missing or Baby cannot verify it supports local chat, the chat header shows why Baby reverted to the default. Turning off observation releases the vision model. Other clients sharing Ollama may need to reload a previous reasoning model.
 
-    | Device | Observation on (download size) | Observation off (download size) |
-    |---|---|---|
-    | NVIDIA | Qwen2.5 7B (4.7 GB) · EXAONE 3.5 7.8B (4.8 GB) · Gemma 4 E4B (6.6 GB) | Qwen2.5 14B (9.0 GB) · Gemma 4 26B-A4B (18.0 GB) · Qwen3 30B-A3B (18.6 GB) |
-    | Mac | Qwen2.5 7B · EXAONE 3.5 7.8B · Gemma 4 E4B · Qwen2.5 32B (19.9 GB) | Qwen2.5 14B · Gemma 4 12B (8.0 GB) · Qwen3 14B (9.3 GB) · Qwen2.5 32B |
+<details>
+<summary>Slow or empty responses</summary>
 
-    - The NVIDIA list was chosen for an RTX 5070 with 12 GB, and the Mac list for a MacBook Pro with 24 GB. On devices with less memory, these models may run slowly or fail to load.
-    - On NVIDIA, the two extra candidates for observation off are MoE models. The part that does not fit in VRAM runs from system RAM, so they can only be chosen for **끌 때** and are never loaded alongside the vision model. If replies are slow, check the wait limits under **실험 → 모델 입력과 대기** and `model_runtime` in the activity log.
-    - On a Mac, Qwen2.5 32B is recommended for 36 GB of unified memory or more.
-  - For models that emit a separate thinking trace, Baby turns that feature off so the answer is not cut off by the token limit.
-  - If you remove a chosen model from Ollama, Baby falls back to the default model and shows **선택한 모델 없음** beside the chat heading. Download it again or choose another model.
+- [Presets](model_profiles.py) use Apple unified memory or the memory of one NVIDIA GPU. Unknown devices default to 7B. Apple Silicon and NVIDIA users can choose from the same list with observation on or off, including larger models. Select **다운로드 후 적용** to review the model and download size before confirming.
+- For example, Qwen2.5 32B (about 19.9 GB) may use system RAM on an RTX 5070 with 12 GB of VRAM, slowing responses. A MacBook Pro with 24 GB of unified memory may run out of space when the vision model is also loaded. File size and runtime memory use differ. Compare **실험 → 모델 입력과 대기** with the `model_runtime` entry in the activity log.
+- Other models may produce invalid JSON for tool calls or spend the generation budget on a thinking trace before returning an answer. Baby requests that models disable separate thinking output when supported. The [EXAONE 3.5 license](https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct/blob/main/LICENSE) limits use to noncommercial research.
+
+</details>
 
 <details>
 <summary>Try a GGUF model you downloaded</summary>
