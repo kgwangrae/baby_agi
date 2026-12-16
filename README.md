@@ -66,7 +66,7 @@ Mass-market foundation models contain enormous knowledge and flexibility in thei
 
 * **System 0 (Plastic emotion engine)** keeps the embedding model fixed and updates emotional memories in `emotion_db`. Emotional state influences which events are stored and recalled. It also enters the reasoning prompt.
 * **Level 4 (Frozen reasoning model)** receives experiences and states as inputs. Baby can switch models with the device or screen setting. Experience does not retrain their weights.
-* **Level 3 (Episodic memory)** stores selected events and summaries in `memory_db`. Baby can also write and read diary entries in `diary/`.
+* **Level 3 (Episodic memory)** stores selected events and summaries in `memory_db`. Baby can also keep diary entries in `diary/` and free-form notes in `notes.json`.
 * **Level 2 (Working memory)** includes screen summaries, recent exchanges and earlier thoughts available for the current decision. Up to eight recent exchanges survive a restart.
 * **Level 1 (Tools and the fact notebook)** includes a calculator and direct access to notes in `facts.json`. A mistaken entry persists too, so check who wrote what.
 
@@ -118,6 +118,7 @@ During rest, the program selects memories for consolidation as the backlog grows
 * **Forgetting.** Events with low remaining arousal and little surprise can be deleted. Retention depends on the kind of memory. Particularly unpleasant events are exempt from this deletion rule.
 * **Memory compression.** The model sees fragments in order of importance, with the time each was recorded. Distinguishing “use dollars just for today” from “use dollars starting today” takes both timing and scope. Once archived, a summary retains source IDs and replaces the originals. Keep a copy before consolidation if you want to check which corrections survived.
 * **Recall and dreams:** During rest, body state controls the chance of a memory surfacing. Thoughts are rare in deep sleep and become more likely near waking through a Smoothstep curve. Without a memory or a thought to revisit, Baby does not fabricate a dream, and a thought does not require speech.
+  * When a dream or spontaneous recollection continues, its initial memory remains an earlier cue rather than being presented as newly recalled. The **활동 기록** summary also shows when Baby was asked to finish because of a limit.
   * Open **활동 기록 → 꿈속에서 한 말** to read what Baby said in a dream. If that thought carries into the next waking exchange, the model sees its dream origin. Dreams leave a short-lived trace. A surprising thought still present on waking may be retained as a hypothesis with supporting memories.
 * **Memory consolidation:** Opportunities to organize memory increase as unprocessed memories accumulate. When a pass makes no progress, Baby waits longer before trying again.
 * **Accelerated Short-Term Forgetting and Stabilization:** If short-term memories pile up too quickly, the system dynamically raises the threshold used to decide what should be forgotten or cleaned up. As the short-term backlog is cleared, the system gradually returns to a stable baseline.
@@ -142,7 +143,7 @@ Baby can only move inside a virtual digital playpen. Instead of executing raw Py
 * **One-Way Visual Isolation (Separating Eyes from Hands):**
 The visual engine can look at Dad's current monitor and summarize it, but it has no permission to click the mouse or type on the keyboard. If Baby sees something on the screen and wants to change something on the computer, it must politely ask Dad in text or go through a strictly guarded tool interface.
 
-* **The “conscience loop” before a write.** When Baby proposes a notebook entry during conversation, the engine estimates how considering that action would shift the current emotional state. A large shift classified as fear can block the write. Calculations and diary tools are exempt from this check. Sleep and available energy impose separate limits.
+* **The “conscience loop” before a write.** When Baby proposes writing to the fact notepad or creating, editing or discarding a free-form note during conversation, the engine estimates how considering that action would shift the current emotional state. A large shift classified as fear can block the write. Calculations and diary tools are exempt from this check. Sleep and available energy impose separate limits.
   * “How does this thought feel now?” and “How will the result feel?” are separate questions. The model’s forecast is reserved for evaluating the returned outcome. It has no vote in this check.
 
 * **No Web Search by Default (Noise Isolation):**
@@ -161,7 +162,7 @@ The underlying claim is simple: language itself can be treated as a human-facing
 
 ### Model selection by device and screen observation
 
-**Reasoning** uses Qwen2.5 Instruct Q4_K_M. At startup and whenever you toggle screen observation, Baby chooses the largest installed local Ollama model up to the size below. Select the model beside the chat heading to see the current choice and what would change with screen observation.
+**Reasoning** uses Qwen2.5 Instruct Q4_K_M by default. At startup and whenever you toggle screen observation, Baby chooses the largest installed local Ollama model up to the size below. Select the model beside the chat heading to see the current choice and what would change with screen observation.
 
 | Example device | Observation on | Off |
 |---|---:|---:|
@@ -171,7 +172,20 @@ The underlying claim is simple: language itself can be treated as a human-facing
 | Mac Studio 48 GB or more | 32B | 32B |
 
 - [Presets](model_profiles.py) use total Apple unified memory or the memory of one NVIDIA GPU. Unknown devices default to 7B. If long conversations or other apps leave too little memory, pin a model such as `AGI_OLLAMA_MODEL=qwen2.5:7b-instruct-q4_K_M`. A separate inference server uses your explicit choice or 7B.
-- With Ollama running, open **상태 → 추론 모델 준비** to see which reasoning models this device needs, then select **다운로드** to install them. The terminal command is `python prepare_models.py reasoning`. If Baby is running, refresh installed models in the status panel or enter `/모델 확인`. Turning off observation releases the vision model. Other clients sharing Ollama may have to reload a reasoning model after Baby switches sizes.
+- With Ollama running, open **상태 → 추론 모델 준비** to see which reasoning models this device needs, then select **다운로드** to install them. After installation, Baby picks a model for the current settings before the next task. Check the model name beside the chat heading.
+  - If you run `python prepare_models.py reasoning` in a terminal while automatic selection is active, select **상태 → 설치 확인 후 적용** or enter `/모델 확인`.
+  - Turning off observation releases the vision model. Other clients sharing Ollama may have to reload a reasoning model after Baby switches sizes.
+
+<details>
+<summary>Try a GGUF model you downloaded</summary>
+
+1. Open **상태 → GGUF 모델**. Pick an installed model or select **새 GGUF 파일 등록** to import one.
+2. Choose a `.gguf` chat model that can respond in JSON. For a split model, select **all shards of one quantization** with their original filenames. For example, select all five `q4_k_m` files for [Qwen2.5 32B Instruct](https://huggingface.co/Qwen/Qwen2.5-32B-Instruct-GGUF/tree/main). This requires [Ollama with split GGUF support](https://github.com/ollama/ollama/blob/main/docs/import.mdx).
+3. Check the name and temporary disk space required, then select **등록 후 적용**. Keep the tab open until the import finishes.
+
+**The selection lasts for this run.** Turning on screen observation keeps the same model. If memory is tight, choose **기본 설정으로 돌아가기** to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a GGUF it used, it asks Ollama to unload it on exit.
+
+</details>
 
 * **Visual Observer (`Qwen2-VL-7B-Instruct-4bit`):**
 This is Baby's "eyes," summarizing Dad's current work screen clearly. It uses Apple Silicon's MLX acceleration runtime efficiently, so passing screen captures into the model produces little overhead and does not noticeably slow the MacBook down.
@@ -293,16 +307,23 @@ Short execution examples are available in [`demo/ko`](demo/ko/). Currently, it i
 **Local app** · Set up the environment and models above and start Ollama. Double-click `Baby.command` on macOS or `Baby.cmd` on Windows. You can also run `conda activate baby_agi` and then `python app.py` from the project folder. If your browser does not open, use the address in the launcher window. Keep it private. It grants access to the conversation and memories.
 
 - Review the last saved state and memories before starting. Check the screen observation setting, then select **Baby 시작하기**. Observation defaults to off when there is no saved preference. The app itself may appear in captures.
-- In **상태** (state), control sleep and screen observation independently. **기억** (memory) shows episodic, archived and emotional memories and the fact notepad. **활동 기록** (activity) shows retrieved memories and tool results for each reasoning step. On narrow screens, select **상태와 기록**.
+- In **상태** (state), control sleep and screen observation independently. **기억** (memory) shows episodic, archived and emotional memories, the fact notepad and free-form notes. **활동 기록** (activity) shows retrieved memories and tool results for each reasoning step. On narrow screens, select **상태와 기록**.
 - While you wait, select **활동 보기** (view activity). The app shows which call is running and the note Baby returned after each completed call. Expand a step to see the previous and new predictions and elapsed time. Select **상태 변화 보기** to compare emotions, fatigue, and reported burden before and after the step. Longer records open in a larger view. If screen observation is on, Baby may see those records on the next turn.
 - Choose **실험 → 수면 → 5배 → 변경 적용** to speed up sleep. Fatigue subsides faster and opportunities to dream or organize memories come sooner. Model calls still take real time and memory dates stay on the calendar. If you put Baby to sleep manually, wake Baby manually too.
   - You can also adjust the cost of looking for a cue for a dream or spontaneous recall, or the threshold for updating emotional memory. Change one setting at a time. In **활동 보기**, check what Baby retrieved, how far the prediction missed, and whether emotional memory changed.
   - Changes take effect between tasks. The settings and the last 50 changes are saved in `runtime_state.json` and carry over to the next run. Restoring defaults keeps the memories Baby has formed.
+- Under **실험 → 교류 필요도** (need for interaction), adjust how the value grows during waking hours and falls after a reply. By default it starts at 0, reaches 0.5 after two hours and 0.75 after four. A reply to a user halves the current value. The clock pauses during sleep and while the app is off. Set **추론에 교류 필요도 전달** to 0 to keep tracking the value without including it in the model input.
+- Set **실험 → 사고와 피로 → 같은 생각을 연달아 한 횟수 전달** to 0 to log repetitions during dreams and spontaneous thought without showing the count to Baby. Compare with the default (1) in **활동 보기**. After the same thought occurs twice, check what Baby does next and which actions were still available.
+- Under **실험 → 한 작업의 추론 한도**, set the maximum number of calls per turn, the time budget, and the output token limit per call. Baby can only wrap up on the last call, so it needs at least two calls to use a calculator and answer based on the result.
+- To compare long inputs or larger models, open **실험 → 모델 입력과 대기** to adjust the context limit and response timeouts. A context limit of 0 uses Ollama's setting. Keep the starting state and model fixed, change one setting at a time, and compare processed input and timeouts. Expand a step in **활동 보기** to see cached input tokens, input processing time and generation time when the server reports them.
 - To see where an answer might have come from, open **활동 보기 → 추론 1 → 함께 보낸 대화와 수첩**. Check whether the answer was already in the recent conversation or fact notepad at the start of that turn.
+  - Under **추론 입력**, **사건 기억(단기)** and **장기 보관 기억** distinguish where each episode was stored at retrieval time. **정서 판단** lists the emotional memories used to estimate the reaction.
+- Under **기억 → 자유 메모**, see what Baby writes, groups or discards. Only the text is required. Baby can add or change titles and group names later. It can search notes and dated diary entries together by keyword. Only requested records appear in the context.
+  - Discarded notes disappear from Baby’s searches but remain visible here and in ZIP backups. Use **전체 ZIP 백업** to keep the full diary and notes. Diagnostic text exports may include what Baby read or wrote through tools.
 - To see what Baby chooses to save in the **fact notepad**, use ordinary conversation, even for names and birthdays. Check **활동 보기** for the request and its outcome. Enter `/facts` to see the current entries.
   - To edit the notepad yourself, enter a single line such as `/facts set Baby name = Robin` while Baby is awake and has enough energy. This overwrites any existing value for that key and skips the model call. The conversation history records which entry you edited without copying the value.
 - **작업 중단** stops further work at the next available checkpoint. An ongoing call may finish and previous writes remain in effect. Closing the tab leaves Baby running. Select **종료** and wait for the process to finish.
-  - Across restarts, Baby skips an identical notebook or diary write if it succeeded or may have taken effect in an unfinished task. This restriction ends when Baby replies or finishes quietly. If the outcome is uncertain, check the notebook or diary before asking again.
+  - Across restarts, Baby skips an identical change to the fact notepad, diary or notes if it succeeded or may have taken effect in an unfinished task. This restriction ends when Baby replies or finishes quietly. If the outcome is uncertain, check the affected record before asking again.
 - The app saves its state in the current working folder. Only excerpts of recent conversations carry over on restart. **활동 보기** shows recent events from this run.
 
 <details>
@@ -312,11 +333,12 @@ The app writes a JSONL trace for each run under `activity_logs/`. **Even a summa
 
 | What you need | Setting before launch |
 |---|---|
-| The actual model input and response | `AGI_ACTIVITY_LOG=detail` (default) |
+| Requests sent to the model and responses returned | `AGI_ACTIVITY_LOG=detail` (default) |
 | Memory IDs and call counts | `AGI_ACTIVITY_LOG=summary` omits raw requests, responses, and repeated context |
 | No trace files | `AGI_ACTIVITY_LOG=off` |
 
 - Under **기억 → 기억 다운로드**, download the three memory collections, fact notepad, saved state, and the latest saved run’s model requests, responses, and tool records in one text file. The opening summary identifies the code version and included records. Baby keeps a copy in `debug_dumps/`.
+  - The trace includes requested context limits and timeouts, plus token counts reported in the response. For each model and context-setting combination, `model_runtime` samples the local Ollama server's loaded state after the first response. It does not prove that the model processed every part of the submitted text.
 - Under **시작 전 → 기억 → 한자가 포함된 기억 삭제**, removal deletes each entry containing unsupported ideographs in full. Review the list and back up anything you need first.
 
 </details>
@@ -336,15 +358,17 @@ Suppose Garam switched from thousands of won to won in December. Ask **“Novemb
 3. Open **활동 보기 → 장기기억 재정리** to see which interpretation changed. If the ledger memory stayed the same, the comparison cannot yet tell you what revising it does.
 4. Once the correction drops out of recent conversation, ask both copies the same question. An answer in the notepad makes it harder to tell which clue helped. If both get **17,000 won for November and 17 won for December**, compare whether they looked up the original and how many calls and how much time they needed.
 
-A review can change what Baby normally recalls while preserving the archived record and its retrieval vector. Compare the two under **장기 보관 기억 → 현재의 회상 표현**. Baby can also request the archived record by ID. If the record was already a summary when archived, that summary is as far back as the lookup goes.
+A review can change what Baby normally recalls while preserving the archived record and its retrieval vector. Compare the two under **장기 보관 기억 → 현재의 회상 표현**. When Baby asks a follow-up question in its own words, it sees the current interpretation alongside the earlier record, which may be excerpted. A direct ID lookup returns the archived text with the current interpretation listed separately. If the record was already a summary when archived, that summary is as far back as the lookup goes.
 
 <details>
 <summary>If retrieval missed the correction, test excerpts and summaries separately</summary>
 
-A long record can lose an exception in the middle when it has to fit the embedding model’s input limit. Close Baby and work from its state folder.
+New episodes and long queries are split to fit the embedding model. Baby weights the resulting vectors by the number of content tokens in each piece, then rescales their average. This gives each episode **one vector and one place in the candidate list**. A brief exception may still get lost among unrelated details.
+
+**Existing vectors stay as they are.** To compare methods, close Baby and work from its state folder.
 
 - Run `python memory_lab.py audit` to count episodic and archived records over the limit.
-- **To compare retrieval**, run `python memory_lab.py reindex --copy-to ../baby-index-test` once with `AGI_EMBEDDING_VIEW=raw` and once with `compact` (the default). Use a different new folder for each run. Keep each setting when opening that copy. Compare which records the same question retrieves. The model can truncate raw input too.
+- **To compare retrieval**, run `python memory_lab.py reindex --copy-to ../baby-index-test` with `AGI_EMBEDDING_VIEW` set to `split` (the default), `compact` (excerpts) or `raw` (original text). Use a different new folder for each run. Keep each setting when opening that copy. Compare which records the same question retrieves. The model can truncate raw input too.
   - Reindexing rebuilds episodic and archived vectors in the copy and leaves existing emotional vectors intact. Set the emotional input format separately with `AGI_EMOTION_VIEW`.
 - **If praise and criticism elicit similar reactions**, compare two copies of the same state. Under **실험 → 정서 판단 → 이번 상황을 따로 읽는 비중**, leave one at the default of 0.5 and set the other to 0. At 0, Baby reads the message and the retrieved episodes together once.
   - At 1, emotional evaluation reads only the context without retrieved episodes. The reasoning model receives the retrieved records at every setting. Setting `AGI_EMOTION_VIEW` to `compact`, `without_retrieved` or `raw` overrides the value in the panel. The `raw` mode skips excerpting.
@@ -363,15 +387,17 @@ Before starting Baby, select **기억 → 실험 상태 백업·복원 → 전�
 1. **Ask with memories intact.** Turn off screen observation so Baby cannot read the answer on your screen. Start Baby, ask the question, and check the answer and **활동 보기 → 추론 1**. Before quitting, select **기억 → 기억 다운로드 → 텍스트 파일 다운로드**. With default logging, the file includes the current memories and the exact requests sent to the model.
 2. **Clear only episodic and archived memories.** Quit, reopen the app, and select the same ZIP. Choose **실험 상태(활동 기록 유지) → 선택 범위 복원** to restore the starting state and keep the local activity logs. Then select **사건·장기 기억 → 선택 범위 초기화**. Check that screen observation is off and repeat the question using the same model.
 
-**Before comparing answers, check how the correction reached the model.** In each run, check **사건 기억과 일기** (memories and diary entries) and **함께 보낸 대화와 수첩** (conversation, notepad, and previous decision) under **추론 1**. If Baby searches again or reads a diary, check the next model call, too.
+**Before comparing answers, check how the correction reached the model.** In each run, check **사건 기억·일기·메모** (memories, diary entries and notes) and **함께 보낸 대화와 수첩** (conversation, notepad, and previous decision) under **추론 1**. If Baby searches again or reads a diary, check the next model call, too.
 
 - If the model never received the original episode in the first run, the two answers tell you little about its effect.
-- If the correction also appears in the conversation, restore the same ZIP before each run and repeat both runs with **최근 대화** cleared. Check the notepad and the previous decision for the same clue.
+- If the correction also appears in recent conversation, repeat both runs from the same ZIP. After restoring the snapshot and applying any reset, select just the exchange with the correction under **첫 질문에서 최근 대화 제외** on the start screen. Check the notepad and the previous decision for the same clue.
+  - This skips the exchange in recent conversation for every model call on the first question. The next question uses the usual history. To clear the saved conversation, use **최근 대화 → 선택 범위 초기화**.
 
 **What the snapshot restores and what to keep separately**
 
-- Restoring **모두** also rolls the activity logs back to the snapshot. **기억 전체** covers episodic, archived and emotional memories, the notepad, recent conversation and diaries. It keeps the current body state, previous decision and experiment settings. Memories can form again during the run.
+- Restoring **모두** also rolls the activity logs back to the snapshot. **기억 전체** covers episodic, archived and emotional memories, the fact notepad, recent conversation, diaries and free-form notes. It keeps the current body state, previous decision and experiment settings. Memories can form again during the run.
 - Activity logs are observation records. Experiment settings include change history. Runtime state includes mood, the previous prediction, and pending writes. Open **상태 → 정서 변화 보기** to inspect valence and mood in the order they were recorded.
+  - Pick a point where valence and mood diverge. Select **활동 보기** to jump to the corresponding task if it is still in the activity panel.
 - ZIP files can contain private conversations and screen contents. Keep models, application code, and exported text dumps separately. Older memory ZIPs support restoring individual components present in the archive.
 
 * When moving memories to another machine, **use the same embedding model and revision**. Before downloading the model, set `EMBEDDING_MODEL_REVISION` in the new machine's `config.py` to the revision shown in the original startup log.

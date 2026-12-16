@@ -83,6 +83,10 @@ def short_name(name: str) -> str:
     return name
 
 
+def installed_name(name: str) -> str:
+    return (name if ":" in name.rsplit("/", 1)[-1] else name + ":latest").lower()
+
+
 def installed_models(server: str) -> set[str]:
     with urllib.request.urlopen(server + "/api/tags", timeout=3) as response:
         entries = json.load(response)["models"]
@@ -91,14 +95,41 @@ def installed_models(server: str) -> set[str]:
     return {str(item.get("name") or item.get("model")).lower() for item in entries if isinstance(item, dict)}
 
 
-def select(profile: Profile, eyes: bool, server: str) -> tuple[str, str, str]:
+def runtime_snapshot(chat_url: str, name: str) -> dict:
+    """응답 뒤 로컬 서버의 적재 상태를 읽는다. 모델의 학습상 최대 문맥과 구분한다."""
+    snapshot = {"requested_model": name, "phase": "after_response"}
+    server = local_server(chat_url)
+    if not server:
+        return {**snapshot, "status": "external_server"}
+    try:
+        with urllib.request.urlopen(server + "/api/ps", timeout=1) as response:
+            data = json.load(response)
+        entries = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError("실행 중 모델 목록의 형식을 읽지 못했습니다.")
+        for item in entries:
+            if isinstance(item, dict) and any(
+                isinstance(item.get(key), str) and installed_name(item[key]) == installed_name(name)
+                for key in ("name", "model")
+            ):
+                return {**snapshot, "status": "loaded", **{
+                    key: item.get(key) for key in ("name", "model", "digest", "context_length", "size", "size_vram")
+                }}
+        return {**snapshot, "status": "not_loaded"}
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        return {**snapshot, "status": "error", "error": str(error)[:240]}
+
+
+def select(profile: Profile, eyes: bool, server: str, *, current: str = "") -> tuple[str, str, str]:
     """요청할 모델명, 대화 화면 표시, 장비와 전환 안내를 반환한다."""
     limit = profile.target(eyes)
     preferred = MODELS[limit]
     try:
         installed = installed_models(server)
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
-        return MODELS[7], "7B · 설치 확인 실패", f"{profile.device} · Ollama 설치 목록 확인 실패({error})"
+        # 설치 직후 목록 조회만 실패해도 쓰던 모델을 내리지 않는다. 화면 관찰 한도는 지킨다.
+        fallback = current if any(current.lower() == tag.lower() and size <= limit for size, tag in MODELS.items()) else MODELS[7]
+        return fallback, short_name(fallback) + " · 설치 확인 실패", f"{profile.device} · Ollama 설치 목록 확인 실패({error})"
 
     def available(target: int) -> int | None:
         return max((size for size, tag in MODELS.items() if size <= target and tag.lower() in installed), default=None)
@@ -150,9 +181,6 @@ def missing_models() -> tuple[str, list[str]]:
         installed = installed_models(server)
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
         raise ValueError("설치 목록을 읽지 못했습니다. Ollama를 실행한 뒤 다시 확인하세요.") from error
-    def installed_name(name: str) -> str:
-        return (name if ":" in name.rsplit("/", 1)[-1] else name + ":latest").lower()
-
     return server, [name for name in names if installed_name(name) not in installed]
 
 

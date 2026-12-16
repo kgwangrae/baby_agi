@@ -138,6 +138,9 @@ class LoadingIntegrationTests(unittest.TestCase):
             self.assertIn("80%", report["embedding_view"])
             self.assertEqual(saved["metadatas"][0]["embedding_mode"], "blend")
             self.assertEqual(saved["metadatas"][0]["current_weight"], 0.2)
+            description = emotion.EmotionQuery("함께", "blend", "따로", 0.005).description()
+            self.assertIn("0.5%", description)
+            self.assertIn("99.5%", description)
 
             for weight in (0, 1):
                 engine.CURRENT_VIEW_WEIGHT = weight
@@ -148,6 +151,9 @@ class LoadingIntegrationTests(unittest.TestCase):
                 chosen = engine.encoder.encode.call_args.args[0]
                 self.assertIsInstance(chosen, str)
                 self.assertEqual("과거 대화" in chosen, weight == 0)
+                engine.evaluate(**inputs, assessment=report)
+                self.assertEqual(report.get("current_weight"), 0 if weight == 0 else None)
+                self.assertEqual(bool(report.get("excluded_retrieved")), weight == 1)
 
             engine.encoder.encode.return_value.tolist.return_value = [1., 0.]
             engine.db.reset_mock()
@@ -155,6 +161,64 @@ class LoadingIntegrationTests(unittest.TestCase):
                                "observation": "도구 결과"}, assessment=report)
             self.assertNotIn("current_weight", report)
             self.assertEqual(engine.db.upsert.call_args.kwargs["metadatas"][0]["embedding_mode"], "compact")
+
+    def test_split_records_and_queries_keep_one_vector_per_event(self):
+        import memory_lab
+
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        encoder = Mock(max_seq_length=6)
+        tokenizer = encoder.tokenizer
+        tokenizer.num_special_tokens_to_add.return_value = 2
+        tokenizer.encode.side_effect = lambda s, add_special_tokens: list(s) + [0, 0] * add_special_tokens
+        tokenizer.side_effect = lambda s, **kw: {"offset_mapping": [(i, i + 1) for i in range(len(s))]}
+
+        def encode(texts):
+            output = Mock()
+            vectors = [[0., 1.] if "단위" in text else [1., 0.] for text in texts]
+            output.tolist.return_value = vectors
+            return output
+
+        encoder.encode.side_effect = encode
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(encoder=encoder)
+        manager.hot_storage, manager.cold_storage = Mock(), Mock()
+        manager.hot_storage.count.return_value = 1
+        manager.hot_storage.query.return_value = {}
+        manager.cold_storage.count.return_value = 0
+        docs = ["시작부분단위변경끝", "시작부분" * 3, "시작부분"]
+        with patch.dict(os.environ, AGI_EMBEDDING_VIEW="split"):
+            for fast in (True, False):
+                tokenizer.is_fast = fast
+                manager.store_memory(docs[0], "", 0)
+                saved = manager.hot_storage.add.call_args.kwargs
+                self.assertEqual(saved["documents"], [docs[0]])
+                self.assertEqual(saved["metadatas"][0]["embedding_chunks"], 3)
+                self.assertEqual(encoder.encode.call_args.args[0], ["시작부분", "단위변경", "끝"])
+                self.assertEqual(len(saved["embeddings"]), 1)
+                x, y = saved["embeddings"][0]
+                self.assertAlmostEqual(x / y, 5 / 4)
+                self.assertAlmostEqual(x * x + y * y, 1.)
+                result = manager.retrieve_memory(docs[0])
+                self.assertFalse(result.errors)
+                self.assertEqual(manager.hot_storage.query.call_args.kwargs["query_embeddings"], [[x, y]])
+
+            collection = Mock()
+            rows = dict(ids=["A", "B", "C"], documents=docs, metadatas=[{"review_text": "교정"}, {}, {}])
+            collection.get.return_value = rows
+            with patch.object(memory_lab, "collections", return_value=[("cold", collection)]):
+                memory_lab.reindex(encoder, apply=True)
+            batch = collection.update.call_args.kwargs
+            self.assertEqual(batch["ids"], rows["ids"])
+            self.assertEqual(batch["metadatas"][0]["review_text"], "교정")
+            self.assertEqual(batch["embeddings"], [[x, y], [1., 0.], [1., 0.]])
+
+            # 조각 하나의 결과가 빠지면 뒤의 사건에 잘못된 벡터가 연결될 수 있습니다.
+            encoder.encode.side_effect = lambda texts: encode(texts[:-1])
+            with patch.object(memory_lab, "collections", return_value=[("cold", collection)]):
+                with self.assertRaises(ValueError):
+                    memory_lab.reindex(encoder, apply=True)
+            collection.update.assert_called_once()
 
     def test_initial_limit_preserves_search_pool_and_deliberate_recall(self):
         with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
@@ -174,8 +238,119 @@ class LoadingIntegrationTests(unittest.TestCase):
             found = manager.retrieve_memory("질문", detail=detail)
             self.assertEqual(found.errors, [])
             self.assertEqual(len(found.memories), expected)
+            self.assertEqual({item.storage for item in found.memories}, {"hot"})
             self.assertEqual(manager.hot_storage.query.call_args.kwargs["n_results"], 8)
             body.on_memory_read.assert_called_with(expected)
+        manager.hot_storage.get.return_value = {"ids": []}
+        review = {"review_text": "12월부터 원", "review_evidence_id": "mem_9",
+                  "embedding_mode": "split", "embedding_chunks": 3}
+        original = (
+            "[EPISODE] Screen observation: 표 | Context: 예전에는 천 원"
+            " | Expect: next user input = none | Before user input = none"
+            " | Thought: " + ("긴 기록 " * 568).strip() + " | Spoke: 부록은 그대로"
+        )
+        manager.hot_storage.count.return_value = 0
+        manager.cold_storage.count.return_value = 1
+        manager.cold_storage.query.return_value = dict(
+            ids=[["mem_0"]], documents=[[original]], metadatas=[[review]], distances=[[0.1]],
+        )
+        for detail in (False, True):
+            result = manager.retrieve_memory("가람의 단위는?", detail=detail)
+            self.assertEqual(len(result.memories), 1)
+            item = result.memories[0]
+            text = item.text
+            self.assertEqual((item.embedding_mode, item.embedding_chunks), ("split", 3))
+            self.assertNotIn("split", text)
+            self.assertIn("12월부터 원", text)
+            self.assertIn("mem_9", text)
+            self.assertNotIn("Expect:", text)
+            self.assertEqual("예전에는 천 원" in text, detail)
+            self.assertEqual("부록은 그대로" in text, detail)
+            self.assertEqual("[Excerpt truncated]" in text, detail)
+            self.assertLessEqual(len(text), manager.MAX_RETRIEVED_MEMORY_CHARS)
+        manager.cold_storage.get.return_value = dict(ids=["mem_0"], documents=[original], metadatas=[review])
+        archived = manager.retrieve_memory("mem_0", detail=True)
+        self.assertEqual(archived.memories[0].storage, "cold")
+        self.assertIn("[DISTANT/episode:", archived.memories[0].text)
+        self.assertIn(original, archived.memories[0].text)
+        self.assertNotIn("12월부터 원", archived.memories[0].text)
+        self.assertEqual(archived.current_interpretation, "12월부터 원")
+
+    def test_recall_seed_trace_records_existing_candidates_without_another_read(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        body = Mock()
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(body_state=body, encoder=Mock(max_seq_length=None))
+        manager.hot_storage, manager.cold_storage = Mock(), Mock()
+        manager.hot_storage.count.return_value = 3
+        manager.cold_storage.count.return_value = 0
+        manager.hot_storage.get.return_value = {
+            "ids": ["mem_real", "mem_dream", "mem_empty"],
+            "documents": ["실제 동물원", "상상 속 동물원", ""],
+            "metadatas": [{"source": "experience"}, {"source": "dream"}, {}],
+        }
+        manager.trace = Mock()
+        seed, ids = manager.sample_dream_seed()
+        self.assertEqual(ids, ["mem_real"])
+        self.assertIn("실제 동물원", seed)
+        manager.hot_storage.get.assert_called_once()
+        manager.hot_storage.query.assert_not_called()
+        body.on_memory_read.assert_called_once_with(3, effort=manager.FLASHBACK_MEMORY_READ_EFFORT)
+        kind, report = manager.trace.call_args.args
+        self.assertEqual(kind, "recall_seed_candidates")
+        self.assertEqual(report["selected"], ids[0])
+        self.assertEqual({row["id"]: row.get("excluded") for row in report["candidates"]},
+                         {"mem_real": None, "mem_dream": "dream", "mem_empty": "empty"})
+        self.assertEqual(report["errors"], [])
+        self.assertFalse(report["cue_embedding_ready"])
+        self.assertNotIn("동물원", str(report))
+
+    def test_recall_seed_trace_distinguishes_empty_reads_from_failed_reads(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        reports = {}
+        for label, count, failure in (
+            ("empty", 0, ""), ("count", 0, "count"), ("related_empty", 2, ""),
+            ("query", 2, "query"), ("get", 1, "get"), ("embedding", 2, "embedding"),
+        ):
+            with self.subTest(label=label), patch.object(memory.MemoryManager, "CHROMA_RETRY_BASE_DELAY", 0):
+                body = Mock()
+                with patch.object(memory.MemoryManager, "_open_chroma_client"):
+                    manager = memory.MemoryManager(body_state=body, encoder=Mock(max_seq_length=None))
+                manager.hot_storage, manager.cold_storage = Mock(), Mock()
+                manager.hot_storage.count.return_value = count
+                manager.cold_storage.count.return_value = 0
+                manager.hot_storage.query.return_value = {}
+                manager.hot_storage.get.return_value = {
+                    "ids": ["mem_real"], "documents": ["실제 동물원"], "metadatas": [{"source": "experience"}],
+                }
+                manager.encoder.encode.return_value.tolist.return_value = [1.0]
+                if failure:
+                    operation = manager.encoder.encode if failure == "embedding" else getattr(manager.hot_storage, failure)
+                    operation.side_effect = OSError("read failed")
+                manager.trace = Mock()
+                seed, ids = manager.sample_dream_seed("동물원")
+                report = manager.trace.call_args.args[1]
+                reports[label] = (seed, ids, report)
+                self.assertEqual(len(report["errors"]), int(bool(failure)))
+                if failure:
+                    expected = "Embedding:" if failure == "embedding" else f"HOT {failure}:"
+                    self.assertTrue(report["errors"][0].startswith(expected))
+                    self.assertLessEqual(len(report["errors"][0]), 240)
+                    self.assertEqual(operation.call_count, 1 if failure == "embedding" else manager.CHROMA_RETRY_COUNT)
+                self.assertEqual(report["cue_embedding_ready"], count > 1 and failure != "embedding")
+                self.assertEqual(manager.encoder.encode.call_count, int(count > 1))
+                if label in {"related_empty", "query", "embedding"}:
+                    manager.hot_storage.get.assert_called_once()
+                    self.assertEqual(ids, ["mem_real"])
+                    body.on_memory_read.assert_called_once_with(1, effort=manager.FLASHBACK_MEMORY_READ_EFFORT)
+                else:
+                    self.assertEqual(ids, [])
+                    body.on_memory_read.assert_called_once_with(0, effort=manager.FLASHBACK_MEMORY_READ_EFFORT)
+        self.assertEqual(reports["empty"][:2], reports["count"][:2])
+        self.assertEqual(reports["related_empty"][:2], reports["query"][:2])
+        self.assertEqual(reports["related_empty"][2]["candidates"], reports["query"][2]["candidates"])
 
     def test_placeholder_in_a_correction_survives_storage_and_cleanup(self):
         with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):

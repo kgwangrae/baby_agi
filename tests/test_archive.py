@@ -29,6 +29,10 @@ class ArchiveTests(unittest.TestCase):
                 db.close()
             elif name.endswith(".json"):
                 value = [{"dad": "질문", "baby": "답"}] if key == "context" else {"기록": "엄마"}
+                if key == "notes":
+                    stamp = "2026-12-16 09:00:00"
+                    value = {"n1234567890": dict(text="단서", title="", group="놀이", created=stamp,
+                                                 updated=stamp, discarded=False)}
                 if key == "runtime":
                     value = {"body_state": {"fatigue": 0.8}, "settings": {"SLEEP_SPEED": 5}, "setting_log": [],
                              "pending_writes": {"write-key": "diary: unknown"},
@@ -94,6 +98,13 @@ class ArchiveTests(unittest.TestCase):
             z.writestr(archive.STATE, '{"setting_log":[false]}')
         with self.assertRaises(ValueError):
             archive.change("settings", bad)
+        self.assertEqual(self.files(), self.baseline)
+        bad = BytesIO()
+        with ZipFile(bad, "w") as z:
+            z.writestr(archive.MANIFEST, json.dumps({"version": 1, "entries": {"notes.json": 1}}))
+            z.writestr("notes.json", '{"n1234567890":{"text":"incomplete"}}')
+        with self.assertRaises(ValueError):
+            archive.change("notes", bad)
         self.assertEqual(self.files(), self.baseline)
         replace = Path.replace
 

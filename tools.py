@@ -10,6 +10,10 @@ from typing import Any
 import unicodedata
 
 
+# 자기 기록을 읽은 본문은 회상 문맥에만 넣고 실행 결과에는 출처만 남긴다.
+SELF_RECORD_READS = frozenset({"read_diary_file", "list_diary_files", "read_note", "search_notes"})
+
+
 class SafeMathEvaluator(ast.NodeVisitor):
     """Small AST evaluator for deterministic calculator calls."""
 
@@ -168,18 +172,10 @@ HAN_LEAK_REPAIR_TERMS = (
 )
 
 CJK_PUNCTUATION_TRANSLATION = str.maketrans({
-    "，": ",",
+    # 전각 ASCII만 좁혀 쓴다. 일괄 호환 변환은 17¹과 171, ㎥와 m3를 합친다.
+    **{chr(code): chr(code - 0xFEE0) for code in range(0xFF01, 0xFF5F)},
+    "\u3000": " ",
     "。": ".",
-    "？": "?",
-    "！": "!",
-    "：": ":",
-    "；": ";",
-    "（": "(",
-    "）": ")",
-    "［": "[",
-    "］": "]",
-    "｛": "{",
-    "｝": "}",
     "、": ",",
     "“": "\"",
     "”": "\"",
@@ -188,10 +184,10 @@ CJK_PUNCTUATION_TRANSLATION = str.maketrans({
 })
 
 def normalize_model_punctuation(text: str) -> str:
-    """모델이 흘린 전각/호환 문자와 CJK 문장부호를 일반 표기로 정리합니다."""
+    """모델이 흘린 전각 ASCII와 CJK 문장부호를 일반 표기로 정리합니다."""
     if not text:
         return ""
-    normalized = unicodedata.normalize("NFKC", str(text))
+    normalized = unicodedata.normalize("NFC", str(text))
     return normalized.translate(CJK_PUNCTUATION_TRANSLATION)
 
 def has_forbidden_han(text: str) -> bool:

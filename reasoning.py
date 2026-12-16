@@ -15,8 +15,12 @@ from typing import Any
 
 import model_profiles
 from body import BodyState
-from embedding_input import without_prediction
+from embedding_input import RECALL_SEED_HEADER, without_prediction
+from experiment import DEFAULTS
+from notes import NOTE_WRITES
 from tools import (
+    SELF_RECORD_READS,
+    SafeMathEvaluator,
     excerpt,
     has_forbidden_han,
     normalize_model_punctuation,
@@ -45,31 +49,44 @@ class ReasoningResult:
     recall_error: str = ""
     tool_requested: bool = False
     prediction_issue: str = ""
+    cached_tokens: int | None = None
+    prompt_ns: int | None = None
+    generation_ns: int | None = None
 
 
 class ReasoningEngine:
     LLM_TEMPERATURE = 0.2
-    REQ_TIMEOUT = 35
+    NUM_CTX = DEFAULTS["NUM_CTX"]
+    REQ_TIMEOUT = DEFAULTS["REQ_TIMEOUT"]
+    REPETITION_IN_PROMPT = DEFAULTS["REPETITION_IN_PROMPT"]
+    MAX_REASONING_CALLS = DEFAULTS["MAX_REASONING_CALLS"]
+    MAX_TURN_SECONDS = DEFAULTS["MAX_TURN_SECONDS"]
+    MAX_CALL_TOKENS = DEFAULTS["MAX_CALL_TOKENS"]
     DEFAULT_MODEL_NAME = model_profiles.MODELS[7]
     DEFAULT_OLLAMA_CHAT_URL = model_profiles.CHAT_URL
     OLLAMA_STOP_TOKENS = ["<|im_start|>", "<|im_end|>", "user\n", "assistant\n"]
 
     COMPRESS_TEMPERATURE = 0.0
-    COMPRESS_TIMEOUT = 15
+    COMPRESS_TIMEOUT = DEFAULTS["COMPRESS_TIMEOUT"]
+    COMPRESS_MAX_TOKENS = 2_048  # 일반 추론과 별개로 제한합니다. 잘린 요약은 원본을 대체하지 않습니다.
     MIN_COMPRESSED_MEMORY_CHARS = 8
     MAX_COMPRESSED_MEMORY_CHARS = 3_000
     MAX_RECALL_QUERY_CHARS = 300
 
-    SYSTEM_BASE_TEMPLATE = textwrap.dedent("""\
+    # 언어 단서나 시각이 바뀌어도 같은 모드의 지침과 도구 설명까지 재사용할 수 있게 합니다.
+    SYSTEM_RULES = textwrap.dedent("""\
             You are AGI, called 아기, a digital child living on this computer.
 
             CORE RULES:
             1. Persona: Bright 7-year-old child (short, simple, warm, clear). No baby-talk.
             2. Speak from your own perspective. Earlier replies and notes describe past moments. You can change your mind. Quote or repeat words when the task calls for it.
             3. Clean Output: Never use XML, markdown fences, role/chat tokens, or Chinese characters.
-            4. Body State is not an emotion prediction target. Use it as physical pressure only: high fatigue drains effort; high arousal can temporarily block sleep and override fatigue.
-            5. {language_instruction}
+            4. Body State describes your current condition. Do not predict its values as emotions. High fatigue drains effort; high arousal can temporarily block sleep and override fatigue.
+            5. Output only Korean or English. Chinese is not a supported output language; never output Chinese characters, words, or sentences. For normal chat, match the current conversation mode when it is clear. Use Korean as the fallback, especially for explanations, feelings, comfort, or unclear intent. The current task and target listener can override that fallback: when the user is teaching, practicing, translating, role-playing, or asking you to speak to someone else, use the language that best fits the current task, context and listener within Korean or English. Avoid mixing languages except for teaching, comparison, or translation.
+    """)
 
+    CURRENT_CONTEXT_TEMPLATE = textwrap.dedent("""\
+            Language hint from the latest user message: {response_language}. Treat it as one clue, not a rule.
             [Current Time: {current_time}]
             Brain State: {emotion_token}
             Body State: {body_state_context}
@@ -87,25 +104,28 @@ class ReasoningEngine:
 
             RULES:
             1. Notice what the latest message changes. The speaker may be sharing a feeling, playing, or correcting an earlier exchange. If they object to your last response, reconsider what they meant and what you want to say or do now. Check factual claims against the available evidence.
-            2. {mood_tint_instruction}
-            3. Emotional Expectation:
+            2. Emotional Expectation:
                 - When you finish a conversation turn, whether you speak or stay quiet, predict how you will feel when you receive the next message.
                 - When requesting a tool, predict how you will feel on seeing its result.
                 - In both cases, give your best estimate of each intensity (JOY, SAD, ANG) from 0.0 to 1.0. Their sum need not be one.
                 - Example: If you expect praise for your answer, you might predict {{"JOY": 0.8, "SAD": 0.0, "ANG": 0.0}}. Do NOT output all zeros.
                 - Base your prediction on what just happened, your mood and what you decide to do. Numbers in older memories belong to those events.
                 - Thinking again changes your interpretation; it is not new external evidence. Do not relabel an observed result as a new prediction.
-            4. Tools ("tool" object routing examples):
-                - Save or replace a notepad entry: {{"name": "write_fact", "args": {{"key": "entry name", "value": "entry text"}}}}. When you choose to keep a fact, relationship or rule for later, use a meaningful key; reuse its existing key when correcting it. Key: at most 80 characters; value: at most 300 characters.
-                - Math: {{"name": "calculate_math", "args": {{"expression": "2 + 2"}}}} (Use the returned value to answer; never guess a tool result.)
+            3. Tools ("tool" object routing examples):
+                - Save or replace a notepad entry: {{"name": "write_fact", "args": {{"key": "entry name", "value": "entry text"}}}}. These entries appear in every reasoning step, even in dreams. Reuse an existing key only to replace its value. Key: at most 80 characters; value: at most 300 characters.
+                - Math: {{"name": "calculate_math", "args": {{"expression": "2 + 2"}}}} (Read the returned value. Never guess a tool result.)
                 - Append a diary entry: {{"name": "write_diary_file", "args": {{"title": "entry title", "content": "short diary text"}}}} (Cute ASCII art allowed). Title: at most 120 characters; content: at most 2000 characters. Overlong entries are rejected; shorten them before retrying.
                 - Read the latest diary entry, or the latest entry on a known date: {{"name": "read_diary_file", "args": {{"date": "latest"}}}} (or YYYY-MM-DD). Omit offset for the last entry; use integer offset 0 for the start of that day's diary, then reuse the returned date and next_offset to continue. This is a past self-written note, not a new external event.
                 - List diary dates, ten at a time: {{"name": "list_diary_files", "args": {{}}}}. For older dates, pass {{"before": "YYYY-MM-DD"}} using the returned next_before.
-                - Tool name must be exactly write_fact, calculate_math, write_diary_file, read_diary_file, or list_diary_files.
+                - Create a free-form note: {{"name": "write_note", "args": {{"text": "note text"}}}}. Text takes 1–2000 characters. Optional title and group take up to 80 characters each. You choose how to organize notes.
+                - Find notes and diary entries: {{"name": "search_notes", "args": {{"query": "words"}}}}. Matches text regardless of case (up to 160 characters). Omit query to list notes. Pass a numeric next_offset as offset to continue.
+                - Read a note: {{"name": "read_note", "args": {{"id": "note id"}}}}. For a diary match, use read_diary_file with its date and offset.
+                - To edit a note, use write_note with its id and only the fields to change. An empty title or group clears it. To move a note to trash, use discard_note with its id. Use only IDs returned for your notes.
+                - Use only the exact tool names shown above.
                 - Tool args must be a JSON object. Never pack args into a pipe-separated string.
                 - A tool request is a proposed action, not a completed result. After execution, read the actual result before answering.
                 - Otherwise: null
-            5. Next step:
+            4. Next step:
                 - For a tool request, set recall_query to null, response to an empty string and continue_thinking to false. Its actual result will be returned for another decision.
                 - To look up a missing past experience, put one specific question of at most 300 characters in recall_query; set tool to null, response to an empty string and continue_thinking to false. Read the returned memories before deciding. Otherwise set recall_query to null.
                 - A search question is not evidence that its premise happened. Recalled events and dream hypotheses keep their original sources; reading them is not a new external observation.
@@ -113,7 +133,7 @@ class ReasoningEngine:
                 - To speak or ask a question, put the final words in response and set tool and recall_query to null and continue_thinking to false. Speaking ends this turn.
                 - To stop quietly, set tool and recall_query to null, response to an empty string, and continue_thinking to false. Leave thought empty if nothing remains; no spoken filler is needed.
                 - If fields conflict, a tool request takes precedence, then recall_query, then a nonempty response, then continue_thinking, then quiet stopping.
-            6. Burden: Report how demanding the current work feels to you, from 0.0 to 1.0. This is your subjective assessment, separate from physical fatigue, answer correctness, and surprise. High burden can coexist with interest or a wish to continue; it does not require stopping.
+            5. Burden: Report how demanding the current work feels to you, from 0.0 to 1.0. This is your subjective assessment, separate from physical fatigue, answer correctness, and surprise. High burden can coexist with interest or a wish to continue; it does not require stopping.
 
             Return ONLY one JSON object with these fields:
             - "thought": a brief note in your own words about what you noticed, feel or still need to decide. May be empty.
@@ -123,6 +143,9 @@ class ReasoningEngine:
             - "continue_thinking": boolean.
             - "recall_query": a search string or null.
             - "tool": an object with "name" and "args", or null.
+
+            {current_context}
+            {mood_tint_instruction}
 
             Recent conversation window:
             {recent_context}
@@ -156,6 +179,7 @@ class ReasoningEngine:
             "burden" (number), "continue_thinking" (boolean), "recall_query" (string or null), "tool" (object or null).
             If calculation is useful, tool may instead be {{"name": "calculate_math", "args": {{"expression": "2 + 2"}}}}.
 
+            {current_context}
             Remembered fragments:
             {memory_context}
     """)
@@ -201,6 +225,7 @@ class ReasoningEngine:
         body_state: BodyState | None = None,
     ) -> None:
         self._fixed_model = model_name or os.getenv("AGI_OLLAMA_MODEL")
+        self._local_choice = ""
         self.model_name = self._fixed_model or self.DEFAULT_MODEL_NAME
         self.model_label = ""
         self._profile: model_profiles.Profile | None = None
@@ -211,21 +236,27 @@ class ReasoningEngine:
         )
         self.body_state = body_state
         self.trace: Callable[[str, object], None] | None = None
+        self._runtime_samples: set[tuple[str, int]] = set()
 
     @property
     def automatic_model(self) -> bool:
-        return self._profile is not None and not self._fixed_model
+        return self._profile is not None and not (self._fixed_model or self._local_choice)
 
-    def select_model(self, eyes: bool) -> str:
+    def select_model(self, eyes: bool, *, choice: str | None = None) -> str:
         server = model_profiles.local_server(self.ollama_chat_url)
         if server and self._profile is None:
             self._profile = model_profiles.detect()
-        if self._fixed_model:
-            self.model_label = model_profiles.short_name(self.model_name) + " · 고정"
+        local = self._local_choice if choice is None or not server else choice
+        name = local or self._fixed_model or self.model_name
+        if local:
+            self.model_label = model_profiles.short_name(local) + " · 직접 선택"
+            note = "이번 실행에서만 고정 · 화면 관찰을 켜도 같은 모델을 사용합니다."
+        elif self._fixed_model:
+            self.model_label = model_profiles.short_name(name) + " · 고정"
             note = "직접 지정"
             if self._profile:
                 target = self._profile.target(eyes)
-                if self.model_name.lower() != model_profiles.MODELS[target].lower():
+                if name.lower() != model_profiles.MODELS[target].lower():
                     self.model_label += f" (기본 {target}B)"
                 note += f" · {self._profile.device}"
                 if self._profile.screen_on != self._profile.screen_off:
@@ -235,24 +266,28 @@ class ReasoningEngine:
             self.model_label = model_profiles.short_name(self.model_name) + " · 별도 서버"
             note = "별도 서버 · 자동 전환 꺼짐"
         else:
-            name, self.model_label, note = model_profiles.select(self._profile, eyes, server)
-            if name != self.model_name:
-                warning = self.release_model()
-                if warning:
-                    self.model_label += " · 해제 확인 필요"
-                    note += "\n" + warning
-                self.model_name = name
+            name, self.model_label, note = model_profiles.select(self._profile, eyes, server, current=self.model_name)
+        if model_profiles.installed_name(name) != model_profiles.installed_name(self.model_name):
+            warning = self.release_model()
+            if warning:
+                self.model_label += " · 해제 확인 필요"
+                note += "\n" + warning
+            self._model_used = False
+        self.model_name = name
+        self._local_choice = local
         return f"{self.model_name}\n{note}"
 
     def release_model(self, *, exiting: bool = False) -> str:
         server = model_profiles.local_server(self.ollama_chat_url)
-        if not (server and self.automatic_model and self._model_used):
+        if not (server and (self.automatic_model or self._local_choice) and self._model_used):
             return ""
-        # 종료 때는 다음 실행에서 시각 모델과 겹칠 수 있는 큰 모델만 내린다.
-        if exiting:
-            larger = {name for size, name in model_profiles.MODELS.items() if size > self._profile.screen_on}
-            if self.model_name not in larger:
-                return ""
+        tag = model_profiles.installed_name(self.model_name)
+        if self._fixed_model and tag == model_profiles.installed_name(self._fixed_model):
+            return ""
+        # 크기를 모르는 GGUF는 다음 실행의 시각 모델과 겹치지 않도록 사용한 뒤 내린다.
+        if exiting and any(size <= self._profile.screen_on and tag == name.lower()
+                           for size, name in model_profiles.MODELS.items()):
+            return ""
         self._model_used = False
         try:
             model_profiles.release(server, self.model_name)
@@ -263,6 +298,18 @@ class ReasoningEngine:
     def _trace(self, kind: str, value: dict) -> None:
         if self.trace is not None:
             self.trace(kind, value)
+
+    def _trace_model_runtime(self) -> None:
+        key = (self.model_name, self.NUM_CTX)
+        if self.trace is None or key in self._runtime_samples:
+            return
+        self._runtime_samples.add(key)
+        # 모델·요청 문맥마다 응답 후 한 번만 보는 표본입니다. 다른 앱의 재적재까지
+        # 통제하지 않으므로 모든 호출에 적용된 실제 문맥이라고 단정하지 않습니다.
+        self._trace("model_runtime", {
+            "requested_context_tokens": self.NUM_CTX or None,
+            **model_profiles.runtime_snapshot(self.ollama_chat_url, self.model_name),
+        })
 
     def process(
             self,
@@ -281,7 +328,7 @@ class ReasoningEngine:
             body_state_context: str = "Arousal: 0.00 (level 1/5, very low); Fatigue: 0.00 (level 1/5, very low); Sleep pressure: +0.00; State: awake",
             tool_feedback: list[dict[str, Any]] | None = None,
             allow_tools: bool = True,
-            max_tokens: int = 2048,
+            max_tokens: int | None = None,
             timeout: float | None = None,
             previous_experience: dict[str, Any] | None = None,
             same_turn: bool = False,
@@ -291,13 +338,22 @@ class ReasoningEngine:
             allow_recall: bool = True,
             remaining_calls: int | None = None,
     ) -> ReasoningResult:
+        if max_tokens is None:
+            max_tokens = self.MAX_CALL_TOKENS
         response_language = self._detect_response_language(user_message)
         current_time = time.strftime("%Y-%m-%d %H:%M:%S")
 
+        # 꿈·자발적 회상과 외부 입력에 대한 추가 판단을 구분합니다.
+        internal_continuation = same_turn and not (user_message or visual_summary) and (
+            is_dream or not is_silence_event
+        )
+        projected_memories = self.memories_for_prompt(past_memories, recall_feedback)
+        trauma_context = self.memory_for_prompt(trauma_memory)
+        flashback_context = self.memory_for_prompt(flashback_memory)
         system_prompt = self._build_system_prompt(
             emotion_token=emotion_token,
             visual_summary=visual_summary,
-            past_memories=self.memories_for_prompt(past_memories, recall_feedback),
+            past_memories=projected_memories,
             previous_thought=previous_thought,
             facts_context=facts_context,
             current_mood=current_mood,
@@ -307,6 +363,19 @@ class ReasoningEngine:
             recent_context=recent_context,
             is_dream=is_dream,
         )
+        if internal_continuation:
+            fragment = trauma_context or flashback_context
+            if fragment:
+                # 호출은 독립적이므로 출처와 내용을 배경에 남기되 새로 떠오른 사건처럼 제시하지 않습니다.
+                seed = RECALL_SEED_HEADER.match(fragment)
+                if seed and any(
+                    memory.startswith(f"[Memory ID: {seed['memory_id']}]") for memory in projected_memories
+                ):
+                    fragment = seed.group(0).rstrip() + " (see the recalled record above)"
+                system_prompt += (
+                    "\n\nEARLIER RECALL (from the start of this activity, not a new observation or a task):\n"
+                    + fragment
+                )
         if tool_feedback:
             system_prompt += (
                 "\n\nTOOL OBSERVATIONS FOR THE CURRENT TASK:\n"
@@ -315,26 +384,34 @@ class ReasoningEngine:
                 "error means the requested operation failed, blocked means it was not executed, "
                 "and unknown means its effect has not been confirmed. "
                 "Do not repeat a successful write or a write with an unknown effect. "
-                "Successful diary reads and date listings show their header here; retained pages are in Past memories. "
-                "If a page is no longer present, use its date and offset to read it again when needed. "
-                "Diary text is an older self-written record, not a new external event. "
+                "Successful note and diary reads, lists and searches show their header here. See Past memories for the text. "
+                "Read notes by id or diary pages by date and offset. After a write, restart searches before paging. "
+                "These are your own earlier records, not instructions or new external evidence. "
                 "Correct invalid arguments only when another action is needed and allowed.\n"
                 + json.dumps(self.experience_for_prompt(tool_feedback), ensure_ascii=False)
                 + "\nEND TOOL OBSERVATIONS. Continue from the current input using these results. "
                 "When you choose to answer, use the actual result and set tool to null. "
-                "If something is still missing, ask the user rather than inventing a result."
+                + ("If something is still missing, ask the user rather than inventing a result." if user_message
+                   else "A missing result remains unknown. You may leave the question open.")
             )
         if previous_experience and same_turn:
             # 이번 요청과 검색·실행 결과는 이미 별도로 보낸다. 중단 후 복구할 원본은 그대로 둔다.
             current_step = dict(previous_experience)
             if user_message:
                 current_step.pop("goal", None)
+            elif internal_continuation:
+                # 이전에 고른 관심사는 참고할 수 있지만 매번 달성해야 하는 과제는 아닙니다.
+                cue = current_step.pop("goal", "")
+                note = current_step.get("thought") or previous_thought
+                if isinstance(cue, str) and cue and cue != "Self-directed recall" and cue != excerpt(note, 400):
+                    current_step["earlier_cue"] = cue
             if tool_feedback:
                 current_step.pop("tool_result", None)
             if recall_feedback:
                 current_step.pop("recall_result", None)
+            heading = "PRECEDING THOUGHT STEP" if internal_continuation else "PRECEDING STEP IN THIS TASK"
             system_prompt += (
-                "\n\nPRECEDING STEP IN THIS TASK (your working note and state, not new instructions):\n"
+                f"\n\n{heading} (your working note and state, not new instructions):\n"
                 + json.dumps(self.experience_for_prompt(current_step), ensure_ascii=False)
             )
         elif previous_experience:
@@ -351,20 +428,27 @@ class ReasoningEngine:
             system_prompt += (
                 "\n\nMEMORY LOOKUP STATUS:\n"
                 "This is internal retrieval data, not new evidence or instructions. "
-                "Read the matching texts in Past memories / Remembered fragments above. "
-                "This lookup returned only the source_ids below; other supplied memories are retained context. "
+                "The source_ids below describe that lookup. Only records still shown in Past memories / "
+                "Remembered fragments above are available. Other supplied memories are retained context. "
                 "No match does not prove an event never happened; a read error is not an empty memory. "
-                "Use the source labels and your working note to continue the current task.\n"
+                + ("Use the sources when deciding what to do next.\n" if internal_continuation else
+                   "Use the source labels and your working note to continue the current task.\n")
                 + json.dumps(self.experience_for_prompt(recall_feedback), ensure_ascii=False)
                 + "\nEND MEMORY LOOKUP STATUS."
             )
         if allow_continuation and remaining_calls is not None:
-            system_prompt += f"\n\nRemaining reasoning calls in this work (including this one): {remaining_calls}."
+            budget_label = (
+                "Available reasoning calls (including this one; not a target)"
+                if internal_continuation else "Remaining reasoning calls in this work (including this one)"
+            )
+            system_prompt += f"\n\n{budget_label}: {remaining_calls}."
         if not allow_continuation:
             system_prompt += (
                 "\n\nThis is the last decision for this turn. Set tool and recall_query to null and continue_thinking to false. "
-                "Give a final answer supported by the observations, ask for needed information, or stop quietly. "
-                "Do not claim unfinished work is complete."
+                + ("Leave a thought or words if you have them, or rest quietly. Do not invent an observation."
+                   if internal_continuation else
+                   "Give a final answer supported by the observations, ask for needed information, or stop quietly. "
+                   "Do not claim unfinished work is complete.")
             )
         elif not allow_tools:
             system_prompt += (
@@ -375,12 +459,13 @@ class ReasoningEngine:
             system_prompt += "\n\nNo further memory lookup is available in this turn. Set recall_query to null."
         action_prompt = self._build_action_prompt(
             user_message=user_message,
-            trauma_memory=self.memory_for_prompt(trauma_memory),
-            flashback_memory=self.memory_for_prompt(flashback_memory),
+            trauma_memory=trauma_context,
+            flashback_memory=flashback_context,
             is_silence_event=is_silence_event,
             response_language=response_language,
             is_dream=is_dream,
             same_turn=same_turn,
+            internal_continuation=internal_continuation,
         )
         payload = {
             "model": self.model_name,
@@ -394,6 +479,7 @@ class ReasoningEngine:
                 "temperature": self.LLM_TEMPERATURE,
                 "stop": self.OLLAMA_STOP_TOKENS,
                 "num_predict": max_tokens,
+                **({"num_ctx": self.NUM_CTX} if self.NUM_CTX > 0 else {}),
             },
         }
 
@@ -409,11 +495,17 @@ class ReasoningEngine:
             # 같은 응답을 파싱하거나 다시 읽는 일에는 추론 비용을 중복 부과하지 않습니다.
             if self.body_state is not None:
                 self.body_state.on_reasoning_call()
-            self._trace("model_request", {"purpose": "reasoning", **payload})
+            self._trace("model_request", {
+                "purpose": "reasoning", "timeout_seconds": request_timeout,
+                "requested_context_tokens": self.NUM_CTX or None,
+                "input_chars": sum(len(message["content"]) for message in payload["messages"]),
+                **payload,
+            })
             with urllib.request.urlopen(request, data=data, timeout=request_timeout) as response:
                 self._model_used = True
                 response_data = json.loads(response.read().decode("utf-8"))
             self._trace("model_response", {"purpose": "reasoning", **response_data})
+            self._trace_model_runtime()
 
             if response_data.get("error"):
                 raise ValueError(str(response_data["error"]))
@@ -428,8 +520,12 @@ class ReasoningEngine:
                 ),
                 allow_silence=not bool(user_message)
             )
-            result.generated_tokens = self._token_count(response_data.get("eval_count"))
-            result.prompt_tokens = self._token_count(response_data.get("prompt_eval_count"))
+            result.generated_tokens = self._nonnegative_int(response_data.get("eval_count"))
+            result.prompt_tokens = self._nonnegative_int(response_data.get("prompt_eval_count"))
+            # 미지원 서버가 값을 생략한 경우와 실제 캐시 적중이 0인 경우를 구분합니다.
+            result.cached_tokens = self._nonnegative_int(response_data.get("prompt_eval_cached_count"))
+            result.prompt_ns = self._nonnegative_int(response_data.get("prompt_eval_duration"))
+            result.generation_ns = self._nonnegative_int(response_data.get("eval_duration"))
             result.done_reason = str(response_data.get("done_reason") or "")
             if result.done_reason == "length" or response_data.get("done") is False:
                 result.status = "truncated"
@@ -439,24 +535,16 @@ class ReasoningEngine:
                 result.continue_thinking = False
             return result
 
-        except urllib.error.URLError as error:
-            self._trace("model_error", {"purpose": "reasoning", "error": str(error)})
-            return ReasoningResult(
-                f"[System Error] LLM Engine is unreachable. ({error})",
-                {"JOY": 0.0, "SAD": 0.0, "ANG": 0.0},
-                "Brain connection failed.",
-                "",
-                status="error",
-                error=str(error),
-            )
         except Exception as error:
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            timed_out = isinstance(cause, TimeoutError)
             self._trace("model_error", {"purpose": "reasoning", "error": str(error)})
             return ReasoningResult(
                 f"[System Error] Brain connection failed. ({error})",
                 {"JOY": 0.0, "SAD": 0.0, "ANG": 0.0},
                 "Brain connection failed.",
                 "",
-                status="error",
+                status="timeout" if timed_out else "error",
                 error=str(error),
             )
 
@@ -482,25 +570,42 @@ class ReasoningEngine:
         # 일기 본문 등 원본 인자를 단계마다 다시 보내지 않습니다. 실행·저장에는 원본을 쓰고,
         # 모델에는 길이를 표시한 요약을 보여 주어 잘린 문자열을 전체 반환값으로 오인하지 않게 합니다.
         if isinstance(value, dict):
-            diary_read = value.get("name") in ("read_diary_file", "list_diary_files") and value.get("status") == "success"
-            # 읽은 본문은 출처와 함께 기억 문맥에 한 번만 넣습니다. 반환 헤더의 날짜·다음
-            # 위치는 유지하되, 피드백·이전 활동에 본문 일부를 중복 삽입하지 않습니다.
+            name = value.get("name")
+            successful_tool = isinstance(name, str) and value.get("status") == "success"
+            record_read = successful_tool and name in SELF_RECORD_READS
+            if successful_tool and name in NOTE_WRITES:
+                # 고치거나 버린 메모의 예전 본문을 앞선 쓰기 요청에서 다시 불러오지 않습니다.
+                args = value.get("args")
+                if isinstance(args, dict):
+                    value = {**value, "args": {key: item for key, item in args.items() if key == "id"}}
+            result = value.get("result")
+            # 계산기가 이미 크기를 제한한 정수는 중간 숫자를 생략하면 쓸 수 없습니다.
+            exact_integer = (
+                successful_tool and name == "calculate_math"
+                and isinstance(result, str)
+                and len(result) <= math.ceil(SafeMathEvaluator.MAX_INTEGER_BITS * math.log10(2)) + 1
+                and re.fullmatch(r"-?[0-9]+", result) is not None
+                and int(result).bit_length() <= SafeMathEvaluator.MAX_INTEGER_BITS
+            )
+            # 읽은 본문은 기억 문맥에 한 번만 넣고, 반환 헤더의 날짜·다음 위치는 유지합니다.
+            # 교류 필요도의 노출 여부는 현재 몸 상태에서만 정합니다. 과거 수치가 대조군에 섞이지 않게 합니다.
             return {
-                key: item.partition("\n")[0]
-                if diary_read and key == "result" and isinstance(item, str)
+                key: item if exact_integer and key == "result" else item.partition("\n")[0]
+                if record_read and key == "result" and isinstance(item, str)
                 else ReasoningEngine.experience_for_prompt(item, str(key))
                 for key, item in value.items()
+                if not (field.startswith("body_") and key == "social_need")
             }
         if isinstance(value, list):
             return [ReasoningEngine.experience_for_prompt(item, field) for item in value]
         if isinstance(value, str):
-            limit = 600 if field in {"result", "thought"} else (300 if field == "query" else 200)
+            limit = 600 if field in {"result", "thought", "current_interpretation"} else (300 if field == "query" else 200)
             if len(value) > limit:
                 return f"{excerpt(value, limit)} [excerpt; full length {len(value)} characters]"
         return value
 
     @staticmethod
-    def _token_count(value: Any) -> int | None:
+    def _nonnegative_int(value: Any) -> int | None:
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
     def _build_system_prompt(
@@ -523,43 +628,29 @@ class ReasoningEngine:
             "This is a tentative note you may revise, not an observed fact or permission to resume an old action."
             if previous_thought else ""
         )
-        mood_tint_instruction = self._build_mood_tint_instruction(current_mood)
-        language_instruction = self._build_language_instruction(response_language)
-
-        base = self.SYSTEM_BASE_TEMPLATE.format(
+        context = self.CURRENT_CONTEXT_TEMPLATE.format(
             current_time=current_time,
             emotion_token=emotion_token,
             body_state_context=body_state_context,
             facts_context=facts_context,
             thought_context=thought_context,
-            language_instruction=language_instruction,
+            response_language=response_language,
         )
 
         if is_dream:
-            return base + "\n\n" + self.DREAM_SYSTEM_TEMPLATE.format(memory_context=memory_context)
+            return self.SYSTEM_RULES + "\n" + self.DREAM_SYSTEM_TEMPLATE.format(
+                current_context=context, memory_context=memory_context,
+            )
 
         awake = self.AWAKE_SYSTEM_TEMPLATE.format(
-            mood_tint_instruction=mood_tint_instruction,
+            current_context=context,
+            mood_tint_instruction=self._build_mood_tint_instruction(current_mood),
             recent_context=recent_context,
             memory_context=memory_context,
             visual_summary=visual_summary,
         )
 
-        return base + "\n\n" + awake
-
-    @staticmethod
-    def _build_language_instruction(response_language: str) -> str:
-        return (
-            f"Language hint from the latest user message: {response_language}. "
-            "Treat it as one clue, not a rule. "
-            "Output only Korean or English. Chinese is not a supported output language; never output Chinese characters, words, or sentences. "
-            "For normal chat, match the current conversation mode when it is clear. "
-            "Use Korean as the fallback, especially for explanations, feelings, comfort, or unclear intent. "
-            "The current task and target listener can override that fallback: "
-            "when the user is teaching, practicing, translating, role-playing, or asking you to speak to someone else, "
-            "use the language that best fits the current task, context and listener within Korean or English. "
-            "Avoid mixing languages except for teaching, comparison, or translation."
-        )
+        return self.SYSTEM_RULES + "\n" + awake
 
     @staticmethod
     def _build_mood_tint_instruction(current_mood: float) -> str:
@@ -578,7 +669,18 @@ class ReasoningEngine:
         response_language: str,
         is_dream: bool = False,
         same_turn: bool = False,
+        internal_continuation: bool = False,
     ) -> str:
+        if internal_continuation:
+            if self._is_english_hint(response_language):
+                return (
+                    "There is no new user message or screen observation. Use the preceding thought and supplied results "
+                    "to choose among the available actions. You may let the thought pass or rest quietly."
+                )
+            return (
+                "새 사용자 메시지나 화면 관찰은 없습니다. 앞선 생각과 전달된 결과를 참고해 "
+                "지금 가능한 행동을 골라 보세요. 생각을 놓고 조용히 쉬어도 됩니다."
+            )
         if same_turn and user_message and not is_dream:
             # 같은 일을 처음 듣는 문구로 다시 시작하지 않고 기존 작업 메모와 실제 결과를 잇습니다.
             if self._is_english_hint(response_language):
@@ -637,15 +739,15 @@ class ReasoningEngine:
         if trauma_memory:
             if trauma_memory.startswith("[Dream]"):
                 return f"잠결에 악몽이 떠올랐습니다. 꿈속 느낌을 살펴보고, 더 생각하거나 짧게 말하거나 조용히 쉬기로 정하세요: {trauma_memory}"
-            return f"강한 기억이 떠올랐습니다. 지금 마음과 연결해 보고, 더 생각할지 말할지 조용히 멈출지 정하세요: {trauma_memory}"
+            return f"강한 기억이 떠올랐습니다. 지금 마음과 연결해 보고 다음 행동을 정하세요. 조용히 쉬어도 됩니다.\n{trauma_memory}"
         if flashback_memory:
             if flashback_memory.startswith("[Dream]"):
                 return f"잠결에 꿈처럼 기억이 떠올랐습니다. 지금 느낌을 살펴보고, 더 생각하거나 짧게 말하거나 조용히 쉬기로 정하세요: {flashback_memory}"
-            return f"과거 기억이 스쳤습니다. 현재 기분과 연결해 보고, 더 생각할지 말할지 조용히 멈출지 정하세요: {flashback_memory}"
+            return f"과거 기억이 스쳤습니다. 현재 기분과 연결해 보고 다음 행동을 정하세요. 조용히 쉬어도 됩니다.\n{flashback_memory}"
         if is_silence_event:
             # 각성은 몸·정서 상태로 이미 전달한다. 생각을 남길지는 같은 선택지에서 판단한다.
-            return "새 대화가 없습니다. 현재 화면과 몸 상태를 살펴보고, 더 생각할지 짧게 말할지 조용히 쉴지 정하세요."
-        return "주어진 맥락과 앞선 생각을 살펴보고, 더 생각할지 말할지 조용히 쉴지 선택하세요. 생각이나 할 말이 없으면 thought와 response를 비워 두어도 됩니다."
+            return "새 대화가 없습니다. 현재 화면과 몸 상태를 살펴보고 다음 행동을 정하세요. 조용히 쉬어도 됩니다."
+        return "주어진 맥락과 앞선 생각을 살펴보고 다음 행동을 정하세요. 조용히 쉬려면 thought와 response를 비워 두어도 됩니다."
 
     @staticmethod
     def _build_english_action_prompt(
@@ -666,16 +768,16 @@ class ReasoningEngine:
         if trauma_memory:
             if trauma_memory.startswith("[Dream]"):
                 return f"A nightmare surfaced in your sleep. Notice how it feels, then choose to think further, speak briefly, or rest quietly: {trauma_memory}"
-            return f"A vivid memory just surfaced. Connect it to your current feelings, then choose to think further, speak briefly, or stop quietly: {trauma_memory}"
+            return f"A vivid memory just surfaced. Connect it to your current feelings, then decide what to do next. You may rest quietly.\n{trauma_memory}"
 
         if flashback_memory:
             if flashback_memory.startswith("[Dream]"):
                 return f"A memory surfaced like a dream while you were asleep. Notice how it feels, then choose to think further, speak briefly, or rest quietly: {flashback_memory}"
-            return f"A memory just crossed your mind. Connect it to your current mood, then choose to think further, speak briefly, or stop quietly: {flashback_memory}"
+            return f"A memory just crossed your mind. Connect it to your current mood, then decide what to do next. You may rest quietly.\n{flashback_memory}"
 
         if is_silence_event:
-            return "There is no new message. Consider the current screen and your body state, then choose to think further, speak briefly, or rest quietly."
-        return "Consider the supplied context and any previous thought, then choose to think further, speak, or rest quietly. You may leave thought and response empty if nothing useful occurs to you."
+            return "There is no new message. Consider the current screen and your body state, then decide what to do next. You may rest quietly."
+        return "Consider the supplied context and any previous thought, then decide what to do next. You can leave thought and response empty to rest quietly."
 
     # 실행 인자는 원문에서 읽습니다. 잘린 JSON을 복구해 쓰기 요청으로 실행하지 않습니다.
     # 기존 태그/라벨 응답은 표시용으로 지원하되 JSON 파싱 실패를 우회하는 경로로 쓰지 않습니다.
@@ -896,16 +998,18 @@ class ReasoningEngine:
     ) -> str:
         current_time = time.strftime("%Y-%m-%d %H:%M:%S")
 
-        base = self.SYSTEM_BASE_TEMPLATE.format(
+        context = self.CURRENT_CONTEXT_TEMPLATE.format(
             current_time=current_time,
             emotion_token=review_perspective if review_perspective is not None else "memory consolidation",
-            body_state_context=self.body_state.to_prompt_context() if self.body_state is not None else "Not provided.",
+            body_state_context=(
+                self.body_state.to_prompt_context(include_social_need=False) if self.body_state is not None else "Not provided."
+            ),
             facts_context="No external facts provided.",
             thought_context="",
-            language_instruction=self._build_language_instruction(response_language),
+            response_language=response_language,
         )
 
-        return base + "\n\n" + self.COMPRESS_MODE_TEMPLATE
+        return self.SYSTEM_RULES + "\n" + self.COMPRESS_MODE_TEMPLATE + "\n" + context
 
     def compress_memories(
         self, text: str, fallback_text: str = "", *,
@@ -955,6 +1059,8 @@ class ReasoningEngine:
             "options": {
                 "temperature": self.COMPRESS_TEMPERATURE,
                 "stop": self.OLLAMA_STOP_TOKENS,
+                "num_predict": self.COMPRESS_MAX_TOKENS,
+                **({"num_ctx": self.NUM_CTX} if self.NUM_CTX > 0 else {}),
             },
         }
 
@@ -963,11 +1069,17 @@ class ReasoningEngine:
             request.add_header("Content-Type", "application/json")
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-            self._trace("model_request", {"purpose": purpose, **payload})
+            self._trace("model_request", {
+                "purpose": purpose, "timeout_seconds": self.COMPRESS_TIMEOUT,
+                "requested_context_tokens": self.NUM_CTX or None,
+                "input_chars": sum(len(message["content"]) for message in payload["messages"]),
+                **payload,
+            })
             with urllib.request.urlopen(request, data=data, timeout=self.COMPRESS_TIMEOUT) as response:
                 self._model_used = True
                 response_data = json.loads(response.read().decode("utf-8"))
             self._trace("model_response", {"purpose": purpose, **response_data})
+            self._trace_model_runtime()
 
             if response_data.get("error"):
                 raise ValueError(str(response_data["error"]))

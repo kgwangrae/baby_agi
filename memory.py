@@ -10,13 +10,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from body import BodyState
 from experiment import DEFAULTS
 from config import apply_model_cache_policy
 from model_loading import load_embedding_model
-from embedding_input import embedding_mode, episode_parts, memory_view, query_view
+from embedding_input import encode_search_inputs, episode_parts, search_input, without_prediction
 from tools import excerpt, remove_forbidden_han, replace_state_file
 
 apply_model_cache_policy()
@@ -26,12 +26,18 @@ from sentence_transformers import SentenceTransformer
 
 
 _NO_CHROMA_FALLBACK = object()
+RecallView = Literal["current", "compare", "original"]
 
 
 @dataclass(frozen=True)
 class RetrievedMemory:
     memory_id: str
     text: str
+    # 보관 위치는 조회 시점에 확정한다. 같은 사건도 나중에 장기로 옮겨질 수 있다.
+    storage: str = ""
+    # 현재 실험 설정과 각 기록을 저장할 때 쓴 방식은 다를 수 있다. 관찰 화면에만 쓴다.
+    embedding_mode: str = ""
+    embedding_chunks: int | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +51,8 @@ class _MemoryCandidate:
 class MemoryRetrieval:
     memories: list[RetrievedMemory] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # 보관 당시의 기록을 그대로 연 경우에도 현재 해석은 별도로 대조할 수 있게 둡니다.
+    current_interpretation: str = ""
 
     @property
     def status(self) -> str:
@@ -85,10 +93,10 @@ class FactNotepad:
         """실제 기존 키와 새 항목의 별칭을 같은 규칙으로 해석한다."""
         # 기존 파일의 키는 읽을 때 고치지 않으므로, 실제 키로 요청한 수정도 그대로 적용한다.
         key = key.strip()
+        clean_key = self._clean_fact_text(key)
         if key in self.facts:
             return key
         normalized_key = self._normalize_key(key)
-        clean_key = self._clean_fact_text(key)
         if clean_key in self.facts:
             return clean_key
         # 이미 저장된 별칭이 하나라면 그 항목을 수정한다. 충돌한 원본을 임의로 합치지 않는다.
@@ -154,10 +162,14 @@ class FactNotepad:
 
     @staticmethod
     def _clean_fact_text(text: str) -> str:
-        text = remove_forbidden_han(text)
-        text = re.sub(r"<\|.*?\|>", "", text)
-        text = text.replace("<FACT>", "").replace("</FACT>", "")
-        return " ".join(text.strip().split())
+        # 직접 입력과 도구 모두 공백 이외의 변경은 기존 항목을 찾기 전에 거절한다.
+        original = " ".join(text.split())
+        cleaned = remove_forbidden_han(text)
+        cleaned = re.sub(r"<\|.*?\|>", "", cleaned)
+        cleaned = cleaned.replace("<FACT>", "").replace("</FACT>", "")
+        if " ".join(cleaned.split()) != original:
+            raise ValueError("저장할 수 없는 글자가 있어요. 수첩은 그대로예요.")
+        return original
 
 
 class MemoryManager:
@@ -328,14 +340,15 @@ class MemoryManager:
         if self.body_state is not None:
             metadata.update(self.body_state.to_memory_metadata())
 
-        view = memory_view(self.encoder, clean_content)
-        if not view.strip():
+        prepared = search_input(self.encoder, clean_content)
+        if not prepared.view.strip():
             raise ValueError("Memory embedding input is empty.")
-        metadata.update(embedding_view=view, embedding_mode=embedding_mode())
+        metadata.update(prepared.metadata())
+        embeddings = encode_search_inputs(self.encoder, [prepared])
         self._chroma_call(
             lambda: self.hot_storage.add(
                 documents=[clean_content],
-                embeddings=[self.encoder.encode(view).tolist()],
+                embeddings=embeddings,
                 metadatas=[metadata],
                 ids=[doc_id],
             )
@@ -345,7 +358,7 @@ class MemoryManager:
             del self._recent_experience_ids[:-self.ARCHIVE_CHUNK_SIZE]
         if self.trace is not None:
             self.trace("memory_saved", {"id": doc_id, "kind": clean_kind, "source": clean_source,
-                                        "embedding_view": view, "source_ids": source_ids or []})
+                                        **prepared.metadata(), "source_ids": source_ids or []})
         if self.body_state is not None:
             self.body_state.on_memory_write(
                 memory_kind=clean_kind,
@@ -482,13 +495,23 @@ class MemoryManager:
         similarities: dict[str, float] = {}
         query_embedding = None
         embedding_attempted = False
+        errors: list[str] = []
+
+        def read(operation: Callable[[], Any], label: str, fallback: Any) -> Any:
+            try:
+                return self._chroma_call(operation)
+            except Exception as error:
+                # 재시도 뒤에도 못 읽은 경우만 남기고, 기존 대체 후보 선택은 유지합니다.
+                errors.append(f"{label}: {error}"[:240])
+                return fallback
+
         clean_cue = remove_forbidden_han(thought_cue).strip()[:600]
         collections = [
-            (collection, self._chroma_call(collection.count, fallback=0))
-            for collection in (self.hot_storage, self.cold_storage)
+            (collection, label, read(collection.count, f"{label} count", 0))
+            for collection, label in ((self.hot_storage, "HOT"), (self.cold_storage, "COLD"))
         ]
-        has_alternatives = sum(count for _, count in collections) > 1
-        for collection, count in collections:
+        has_alternatives = sum(count for _, _, count in collections) > 1
+        for collection, label, count in collections:
             if not count:
                 continue
             window = min(count, self.DREAM_CANDIDATE_WINDOW)
@@ -498,15 +521,16 @@ class MemoryManager:
                 try:
                     query_embedding = self._embed_text(clean_cue)
                 except Exception as error:
+                    errors.append(f"Embedding: {error}"[:240])
                     print(f"[System] Thought cue lookup skipped: {error}")
             if query_embedding is not None:
                 # 기존 두 구간의 총한도 안에서 임의 후보 일부만 의미 검색으로 바꿉니다.
-                related = self._chroma_call(
+                related = read(
                     lambda: collection.query(
                         query_embeddings=[query_embedding], n_results=max(1, window // 2),
                         include=["documents", "metadatas", "distances"],
                     ),
-                    fallback={},
+                    f"{label} query", {},
                 )
                 for doc_id, document, metadata, distance in zip(
                     (related.get("ids") or [[]])[0], (related.get("documents") or [[]])[0],
@@ -521,9 +545,9 @@ class MemoryManager:
             if random_window:
                 windows.add((random.randint(0, max(0, count - random_window)), random_window))
             for offset, limit in windows:
-                result = self._chroma_call(
+                result = read(
                     lambda: collection.get(limit=limit, offset=offset, include=["documents", "metadatas"]),
-                    fallback={},
+                    f"{label} get", {},
                 )
                 for doc_id, document, metadata in zip(
                     result.get("ids") or [], result.get("documents") or [], result.get("metadatas") or []
@@ -534,9 +558,12 @@ class MemoryManager:
             self.body_state.on_memory_read(len(candidates), effort=self.FLASHBACK_MEMORY_READ_EFFORT)
 
         weighted_ids: list[tuple[str, float]] = []
+        diagnostics = []
         now = datetime.now()
         for doc_id, (document, metadata) in candidates.items():
             if self._is_empty_memory(document) or self._memory_source(document, metadata) == "dream":
+                if self.trace is not None:
+                    diagnostics.append({"id": doc_id, "excluded": "empty" if self._is_empty_memory(document) else "dream"})
                 continue
             try:
                 remembered_at = datetime.strptime(str(metadata.get("time", ""))[:15], "%Y%m%d_%H%M%S")
@@ -551,11 +578,22 @@ class MemoryManager:
             # 후보가 이미 겹쳐도 현재 생각이 선택 확률에 반영되도록 기존 의미 가중치를 씁니다.
             weight += self.RETRIEVAL_SIMILARITY_WEIGHT * similarities.get(doc_id, 0.0)
             weighted_ids.append((doc_id, weight))
-        if not weighted_ids:
+            if self.trace is not None:
+                diagnostics.append({
+                    "id": doc_id, "weight": weight, "recency": recency, "arousal": arousal, "surprise": surprise,
+                    "similarity": similarities.get(doc_id, 0.0),
+                })
+        selected_id = self._weighted_choice(weighted_ids) if weighted_ids else None
+        if self.trace is not None:
+            # 후보 선택과 이후 추론의 고착을 구별합니다. 원문 재조회나 임베딩은 하지 않습니다.
+            self.trace("recall_seed_candidates", {
+                "cue_present": bool(clean_cue), "cue_embedding_ready": query_embedding is not None,
+                "candidates": diagnostics, "selected": selected_id, "errors": errors,
+            })
+        if selected_id is None:
             return "", []
-        selected_id = self._weighted_choice(weighted_ids)
         document, metadata = candidates[selected_id]
-        document = self._recall_text(document, metadata, detail=False)
+        document = self._recall_text(document, metadata, view="current")
         excerpt = document[:self.MAX_MEMORY_CONTENT_CHARS]
         if len(document) > len(excerpt):
             excerpt += " [Excerpt truncated]"
@@ -909,30 +947,30 @@ class MemoryManager:
             and self._memory_source(document, metadata) == "experience"
         )
 
-    @staticmethod
-    def _recall_text(document: str, metadata: dict, *, detail: bool) -> str:
+    @classmethod
+    def _recall_text(cls, document: str, metadata: dict, *, view: RecallView) -> str:
         reviewed = str(metadata.get("review_text") or "").strip()
-        if not reviewed:
+        if not reviewed or view == "original":
             return document
         label = "Current recollection (interpretation, not another observation)"
-        if detail:
-            # 정확한 원래 기록을 요청하면 해석과 섞지 않고 그 기록을 돌려줍니다.
-            return document
         evidence_id = str(metadata.get("review_evidence_id") or "")
         evidence = f"\nLater experience ID: {evidence_id}" if evidence_id else ""
-        return (
-            f"{label}: {reviewed}{evidence}\n"
-            "Original record retained; use its Memory ID in recall_query for details."
-        )
+        current = f"{label}: {reviewed}{evidence}"
+        if view == "current":
+            return current
+        # 다시 물었을 때 정정이 사라지지 않게 하고, 같은 사건을 두 근거로 세지 않습니다.
+        prefix = current + "\nEarlier record of the same memory: "
+        available = cls.MAX_MEMORY_CONTENT_CHARS - len(prefix)
+        return prefix + excerpt(without_prediction(document), available, marker=" [Excerpt truncated] ")
 
-    def _render_memory(self, doc_id: str, document: str, metadata: dict, label: str, *, detail: bool) -> RetrievedMemory:
+    def _render_memory(self, doc_id: str, document: str, metadata: dict, label: str, *, view: RecallView) -> RetrievedMemory:
         timestamp = metadata.get("time", "unknown")
         kind = str(metadata.get("kind", "episode")).lower()
         arousal = self._read_metadata_number(metadata, "arousal", 0.0)
         importance = "CRITICAL" if arousal > 0.6 else "SIGNIFICANT" if arousal > 0.3 else "NORMAL"
         source = self._memory_source(document, metadata)
         source_label = "dream hypothesis, not observed" if source == "dream" else source
-        recalled = self._recall_text(document, metadata, detail=detail)
+        recalled = self._recall_text(document, metadata, view=view)
         excerpt = recalled[:self.MAX_MEMORY_CONTENT_CHARS]
         if len(recalled) > len(excerpt):
             excerpt += " [Excerpt truncated]"
@@ -944,7 +982,10 @@ class MemoryManager:
         )
         if len(text) > self.MAX_RETRIEVED_MEMORY_CHARS:
             text = text[:self.MAX_RETRIEVED_MEMORY_CHARS - 20] + " [Excerpt truncated]"
-        return RetrievedMemory(doc_id, text)
+        return RetrievedMemory(
+            doc_id, text, "hot" if label == "VIVID" else "cold",
+            metadata.get("embedding_mode", ""), metadata.get("embedding_chunks"),
+        )
 
     def _retrieve_by_id(self, doc_id: str) -> MemoryRetrieval:
         errors = []
@@ -956,12 +997,13 @@ class MemoryManager:
                 document = remove_forbidden_han(rows["documents"][0]).strip()
                 if self._is_empty_memory(document):
                     continue
-                item = self._render_memory(doc_id, document, rows["metadatas"][0] or {}, label, detail=True)
+                metadata = rows["metadatas"][0] or {}
+                item = self._render_memory(doc_id, document, metadata, label, view="original")
                 if self.body_state is not None:
                     self.body_state.on_memory_read(1)
                 if self.trace is not None:
                     self.trace("memory_retrieval", {"query": doc_id, "detail": True, "selected": [doc_id], "errors": errors})
-                return MemoryRetrieval([item], errors)
+                return MemoryRetrieval([item], errors, str(metadata.get("review_text") or "").strip())
             except Exception as error:
                 errors.append(f"{label}: {error}"[:240])
         return MemoryRetrieval(errors=errors)
@@ -1056,7 +1098,8 @@ class MemoryManager:
             if self.trace is not None:
                 diagnostics.append({
                     "id": doc_id, "similarity": similarity_score, "score": affective_score, "accepted": accepted,
-                    "embedding_mode": (metadata or {}).get("embedding_mode", "raw"),
+                    "embedding_mode": (metadata or {}).get("embedding_mode"),
+                    "embedding_chunks": (metadata or {}).get("embedding_chunks"),
                 })
             if not accepted:
                 continue
@@ -1066,9 +1109,9 @@ class MemoryManager:
                 (self._source_ids(metadata) or [doc_id])
                 if source == "experience" and kind == "consolidated" else [doc_id]
             )
-            if not detail and metadata.get("review_text") and metadata.get("review_evidence_id"):
+            if metadata.get("review_text") and metadata.get("review_evidence_id"):
                 roots.add(str(metadata["review_evidence_id"]))
-            memory = self._render_memory(doc_id, clean_document, metadata, label, detail=detail)
+            memory = self._render_memory(doc_id, clean_document, metadata, label, view="compare" if detail else "current")
             memories.append(_MemoryCandidate(affective_score, memory, frozenset(roots)))
 
         memories.sort(key=lambda item: item.score, reverse=True)
@@ -1125,15 +1168,15 @@ class MemoryManager:
         # 멈춘다. 이미 저장한 묶음은 이동을 마쳐 같은 원문을 다시 압축하지 않는다.
         if should_interrupt and should_interrupt():
             return 0
-        views = [memory_view(self.encoder, document) for document in cold_documents]
-        if any(not view.strip() for view in views):
+        prepared = [search_input(self.encoder, document) for document in cold_documents]
+        if any(not item.view.strip() for item in prepared):
             return 0  # 원문은 그대로 둡니다.
-        embeddings = self._chroma_call(lambda: [self.encoder.encode(view).tolist() for view in views])
+        embeddings = encode_search_inputs(self.encoder, prepared)
         if should_interrupt and should_interrupt():
             return 0
         # 삭제 대상은 이번에 옮긴 원문 ID다. 꿈의 근거 등 계보(source_ids)는 삭제에 쓰지 않는다.
         cold_metadatas[0] = dict(cold_metadatas[0], move_pending=True, move_ids=json.dumps(ids),
-                                 embedding_view=views[0], embedding_mode=embedding_mode())
+                                 **prepared[0].metadata())
         self._chroma_call(
             lambda: self.cold_storage.upsert(
                 ids=cold_ids,
@@ -1145,7 +1188,7 @@ class MemoryManager:
         self._finish_archive(cold_ids[0], ids)
         if self.trace is not None:
             self.trace("memory_archived", {"id": cold_ids[0], "source_ids": ids,
-                                           "embedding_view": views[0]})
+                                           **prepared[0].metadata()})
         return len(ids)
 
     def _finish_archive(self, archive_id: str, ids: list[str]) -> None:
@@ -1405,7 +1448,7 @@ class MemoryManager:
         return f"Body: ARO={body_arousal:.2f}, FAT={body_fatigue:.2f}, PRESS={body_pressure:+.2f}"
 
     def _embed_text(self, text: str) -> list[float]:
-        return self.encoder.encode(query_view(self.encoder, text)).tolist()
+        return encode_search_inputs(self.encoder, [search_input(self.encoder, text, query=True)])[0]
 
     @classmethod
     def _open_chroma_client(cls, db_path: str) -> Any:

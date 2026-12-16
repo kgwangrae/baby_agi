@@ -18,6 +18,7 @@ function renderState(s) {
     ["피로", b.fatigue],
     ["각성", b.arousal],
     ["생각할 여력", b.thought_readiness],
+    ["교류 필요도", b.social_need],
   ]) {
     const item = node("div", null, "metric"),
       line = node("div", null, "line");
@@ -64,6 +65,10 @@ const toolNames = {
   write_diary_file: "일기 쓰기",
   read_diary_file: "일기 읽기",
   list_diary_files: "일기 목록",
+  write_note: "메모 쓰기·수정",
+  read_note: "메모 읽기",
+  search_notes: "메모·일기 검색",
+  discard_note: "메모 버리기",
 };
 const outcomes = { success: "성공", error: "실패", blocked: "미실행", unknown: "저장 여부를 확인할 수 없음" };
 const reasons = {
@@ -71,6 +76,8 @@ const reasons = {
   quiet: "이번에는 답하지 않았어요.",
   interrupted: "작업을 멈췄어요.",
   budget: "이번 작업의 실행 한도에 도달했어요.",
+  time_limit: "이번 작업의 시간 한도에 도달했어요.",
+  timeout: "모델 응답 대기 시간이 지났어요.",
   rest: "더 생각할 여력이 없어 작업을 멈췄어요.",
   after_tool: "앞선 도구 요청을 처리한 뒤에는 추가 작업을 할 수 없어 멈췄어요.",
   state_error: "진행 상황을 저장하지 못해 멈췄어요. 저장 폴더의 여유 공간과 쓰기 권한을 확인해 주세요.",
@@ -96,7 +103,8 @@ function addTrace(e) {
     group = node("section");
     group.id = "turn-" + e.turn;
     const subject = labelTurn === e.turn ? turnLabel : "활동 기록";
-    group.append(node("div", e.time.slice(11) + " · " + subject, "turn"));
+    const stamp = e.time.slice(11) + (e.turn ? " · 작업 " + e.turn : "");
+    group.append(node("div", stamp + " · " + subject, "turn"));
     events.prepend(group);
   }
   $("traceHint").hidden = true;
@@ -128,7 +136,12 @@ function addTrace(e) {
   } else if (e.kind === "recall") {
     const status = { ok: "성공", empty: "결과 없음", partial: "일부 실패", error: "실패", blocked: "미실행", invalid: "잘못된 요청" };
     title = "기억 추가 조회 · " + (status[e.value.status] || e.value.status);
-    content = { 검색어: e.value.query, "출처 ID": e.value.source_ids, 상세: e.value.message, "걸린 시간(초)": e.value.elapsed_seconds };
+    if (Number.isInteger(e.value.new_source_count) && e.value.source_ids?.length)
+      title += ` · 이번 작업에서 처음 찾은 기록 ${e.value.new_source_count}/${e.value.source_ids.length}건`;
+    if (e.value.storage?.length) title += " · " + [...new Set(e.value.storage.map(storageLabel))].join(" · ");
+    const ids = e.value.source_ids?.map((id, i) => e.value.storage?.[i] ? storageLabel(e.value.storage[i]) + " · " + id : id);
+    content = { 검색어: e.value.query, "출처 ID": ids, 상세: e.value.message, "걸린 시간(초)": e.value.elapsed_seconds };
+    if (e.value.current_interpretation) content["보관 기록과 함께 보낸 현재 해석"] = e.value.current_interpretation;
   } else if (e.kind === "seed") {
     title = e.value.origin === "dream" ? "꿈의 단서" : "생각의 단서";
     content = { "떠올린 기억": e.value.excerpt, "기억 ID": e.value.source_ids, "앞선 생각": e.value.cue };
@@ -156,11 +169,22 @@ function addTrace(e) {
       thought: "혼자 생각하기",
       observation: "화면 관찰",
     };
-    const result = e.value.dream_response ? "꿈속 발화" : reasons[e.value.reason] || e.value.reason;
+    const internal = ["dream", "recall", "thought"].includes(e.value.origin);
+    const result = e.value.dream_response ? "꿈속 발화"
+      : internal && e.value.reason === "quiet" ? "조용히 생각을 마쳤어요."
+      : reasons[e.value.reason] || e.value.reason;
     const count = `추론 ${e.value.calls}회 · ${e.value.seconds}초`;
     const header = group.querySelector(".turn");
     if (e.value.origin !== "user") header.append(" · " + (origins[e.value.origin] || e.value.origin));
     header.append(node("div", `${count} · ${result}`, "outcome"));
+    if (Number.isFinite(e.value.social_need_after)) {
+      header.append(node("div", "문답으로 바뀐 교류 필요도 " + stateScore(e.value.social_need_before)
+        + " → " + stateScore(e.value.social_need_after), "caption"));
+    }
+    const decisionLimit = limits[e.value.finish_only_reason];
+    if (decisionLimit && ["answered", "quiet"].includes(e.value.reason)) {
+      header.append(node("div", decisionLimit, "caption"));
+    }
     if (e.value.dream_response) group.append(details("꿈속에서 한 말", e.value.dream_response));
     return;
   }
@@ -270,7 +294,7 @@ function thoughtState(update) {
   } else if (hasEmotion) {
     verdict.append(node("strong", "내부 정서 차이 " + stateScore(a.error)),
       node("div", "생각 직전 정서와 이번 속생각에서 추정한 반응을 비교했어요."),
-      node("div", "내부 해석은 새 외부 경험으로 정서 기억에 저장하지 않아요."));
+      node("div", "지금의 정서는 바뀔 수 있어요. 같은 일을 여러 번 겪은 것처럼 학습하지 않도록 속생각은 새 외부 경험으로 정서 기억에 저장하지 않아요."));
   } else {
     verdict.append(node("div", update.skipped === "tool_pending"
       ? "도구 결과를 기다리는 단계예요. 결과를 받은 뒤의 정서는 별도로 확인할 수 있어요."
@@ -282,9 +306,9 @@ function thoughtState(update) {
     math.append(node("summary", "정서 계산과 검색 근거"), comparisonTable(a, false, true));
     if (Number.isFinite(a.raw_error)) {
       const gaps = axes.map(k => stateScore(a.gaps?.[k])).join(" + ");
-      math.append(node("div", `(${gaps}) ÷ 3 ≈ ${stateScore(a.raw_error)}`));
+      math.append(node("div", `(${gaps}) ÷ 3 ≈ ${thresholdScore(a.raw_error, a.smoothing_cutoff)}`));
       if (a.raw_error > 0 && a.raw_error < a.smoothing_cutoff)
-        math.append(node("div", `평균이 ${a.smoothing_cutoff} 미만이라 절반만 반영했어요.`));
+        math.append(node("div", smoothingNote(a)));
     }
     if (a.embedding_view) {
       const input = node("details");
@@ -304,11 +328,14 @@ function thoughtState(update) {
   block.append(readButton("추론 " + update.index + " · 상태 변화", body, "상태 변화 보기"));
   return block;
 }
-function errorScore(a) {
-  // 반올림으로 기록 기준을 넘었는지 모호해질 때만 원래 자릿수를 쓴다.
-  const short = score(a.error);
-  const sameSide = Math.sign(Number(short) - a.threshold) === Math.sign(a.error - a.threshold);
-  return sameSide ? short : String(a.error);
+function thresholdScore(value, threshold) {
+  // 반올림으로 기준값과의 대소 관계가 달라질 때만 원래 자릿수를 쓴다.
+  const short = score(value);
+  const sameSide = Math.sign(Number(short) - threshold) === Math.sign(value - threshold);
+  return sameSide ? short : String(value);
+}
+function smoothingNote(a) {
+  return `작은 흔들림에 덜 반응하도록 평균이 ${a.smoothing_cutoff} 미만이면 절반만 반영해요.`;
 }
 function comparisonTable(a, tool, internal = false) {
   const table = node("table");
@@ -337,6 +364,11 @@ function comparisonTable(a, tool, internal = false) {
   if (a.expected) addRow("절대 차이", a.gaps, Math.max(...Object.values(a.gaps)));
   return table;
 }
+function blendLabel(weight) {
+  if (weight === 0) return "이번 말과 떠오른 사건을 함께 한 번만 읽어요.";
+  if (weight === 1) return "떠오른 사건을 빼고 이번 상황만 읽어요.";
+  return `사건 없이 ${score(weight * 100)}% + 사건과 함께 ${score((1 - weight) * 100)}%`;
+}
 function comparison(a, tool = false) {
   const box = node("section", null, "comparison");
   if (!a.estimate) {
@@ -351,9 +383,13 @@ function comparison(a, tool = false) {
   box.append(node("strong", tool ? "도구 결과를 봤을 때의 정서" : "이번 말을 들었을 때의 정서"),
     comparisonTable(a, tool),
     node("div", `정서 기억에서 구한 유쾌도가 ${reaction} 0이에요.`, "explain"));
-  if (a.current_weight) {
-    const pct = Math.round(a.current_weight * 100);
-    box.append(node("div", `이번 상황을 두 번 읽어 정서 기억을 찾았어요. 떠오른 사건을 빼고 읽은 쪽을 ${pct}%, 함께 읽은 쪽을 ${100 - pct}% 반영했어요.`, "explain"));
+  if (a.current_weight > 0) {
+    const blend = node("div", null, "explain");
+    blend.append(node("strong", blendLabel(a.current_weight)),
+      node("div", "짧은 말이 긴 회상에 묻히지 않도록 두 입력을 섞어 정서 기억을 한 번 검색했어요."));
+    box.append(blend);
+  } else if (a.current_weight === 0) {
+    box.append(node("div", blendLabel(0), "explain"));
   }
   if (a.excluded_retrieved) {
     box.append(node("div", "비교 실험 중 · 검색한 과거 기록은 답변 모델에만 보내고 정서 계산에서는 뺐어요.", "explain"));
@@ -361,10 +397,10 @@ function comparison(a, tool = false) {
   const verdict = node("div", null, "verdict");
   if (a.expected) {
     const gaps = axes.map(k => score(a.gaps[k])).join(" + ");
-    verdict.append(node("strong", "예측 오차(RPE) " + errorScore(a)),
-      node("div", `(${gaps}) ÷ 3 ≈ ${score(a.raw_error)}`));
+    verdict.append(node("strong", "예측 오차(RPE) " + thresholdScore(a.error, a.threshold)),
+      node("div", `(${gaps}) ÷ 3 ≈ ${thresholdScore(a.raw_error, a.smoothing_cutoff)}`));
     if (a.raw_error > 0 && a.raw_error < a.smoothing_cutoff) {
-      verdict.append(node("div", `평균이 ${a.smoothing_cutoff} 미만이라 절반만 반영했어요.`));
+      verdict.append(node("div", smoothingNote(a)));
     }
     verdict.append(node("div", a.stored != null
       ? `오차가 ${a.threshold}보다 커서 정서 기억에 유쾌도 ${score(a.stored)}를 저장했어요.`
@@ -390,9 +426,8 @@ function comparison(a, tool = false) {
   steps.append(node("li", a.valence >= 0
     ? `기쁨은 유쾌도 × 직전 각성이에요. ${v} × ${arousal} ≈ ${score(a.estimate.JOY)}예요.`
     : `슬픔은 ${score(-a.valence)} × (1 − ${arousal}), 분노는 ${score(-a.valence)} × ${arousal}로 계산해요.`));
-  if (a.expected) {
-    steps.append(node("li", `예측 오차(RPE)는 세 항목의 절대 차이를 평균한 값이에요. 평균이 ${a.smoothing_cutoff} 미만일 때만 절반으로 줄여요.`));
-  }
+  if (a.expected) steps.append(node("li", "예측 오차(RPE)는 세 항목의 절대 차이를 평균한 값이에요."
+    + (a.raw_error >= a.smoothing_cutoff ? " " + smoothingNote(a) : "")));
   if (a.stored != null) {
     const predicted = score(a.predicted_valence);
     steps.append(
@@ -432,6 +467,45 @@ function appendForecast(el, step) {
   block.append(node("strong", titles[step.prediction_target] || "새 예측"), node("div", forecast));
   el.append(block);
 }
+const storageNames = new Map(Array.from($("category").options, option => [option.value, option.text]));
+storageNames.set("diary", "일기 본문").set("diary_index", "일기 목록").set("recent", "최근 대화");
+storageNames.set("note", "자유 메모").set("note_search", "메모·일기 검색 결과");
+function storageLabel(storage) {
+  return storageNames.get(storage) || "기억";
+}
+function memoryTags(step) {
+  const tags = node("span", null, "memoryTags"), inputs = node("span");
+  const counts = new Map();
+  for (const {storage} of step.memories) counts.set(storage, (counts.get(storage) || 0) + 1);
+  for (const [storage, count] of counts)
+    inputs.append(node("span", storageLabel(storage) + " " + count + "건", storage || ""));
+  for (const source of step.context_sources || []) inputs.append(node("span", storageLabel(source)));
+  if (inputs.childElementCount) tags.append(node("small", "추론 입력"), inputs);
+  const count = step.assessment?.sources?.length;
+  if (count) {
+    const sources = node("span");
+    sources.append(node("span", storageLabel("emotion") + " " + count + "건", "emotion"));
+    tags.append(node("small", "정서 판단"), sources);
+  }
+  return tags;
+}
+const indexModes = new Map([["split", "전체 분할"], ["compact", "발췌"], ["raw", "원문 입력"]]);
+function memoryDetails(memories) {
+  const list = node("div");
+  memories.forEach((memory, i) => {
+    const item = node("article", null, "record");
+    const mode = indexModes.get(memory.embedding_mode);
+    const pieces = Number.isInteger(memory.embedding_chunks) ? ` · 입력 ${memory.embedding_chunks}개` : "";
+    item.append(node("strong", (i + 1) + ". " + storageLabel(memory.storage)), value({
+      ...(memory.memory_id ? { "기억 ID": memory.memory_id } : {}),
+      ...(["hot", "cold"].includes(memory.storage) ? { "검색 벡터를 만든 방식": (mode || "기록 없음") + pieces } : {}),
+      "모델에 보낸 내용": memory.text,
+      ...(memory.original_text ? { "요청용으로 가공하기 전": memory.original_text } : {}),
+    }));
+    list.append(item);
+  });
+  return list;
+}
 function inferenceStep(step) {
   const el = node("details", null, "inference");
   el.dataset.index = step.index;
@@ -439,15 +513,18 @@ function inferenceStep(step) {
   const tags = [`추론 ${step.index}`];
   if (step.status !== "ok") {
     el.classList.add("failedStep");
-    tags.push("응답 오류");
+    tags.push(step.status === "time_limit" ? "작업 시간 초과" :
+      step.status === "timeout" ? "응답 대기 시간 초과" : "응답 오류");
   } else if (step.continue_thinking) tags.push("추가 추론 요청");
-  if (step.memories.length) tags.push(`사건·일기 ${step.memories.length}건`);
   if (step.seconds != null) tags.push(step.seconds + "초");
   heading.append(node("span", tags.join(" · ")));
+  if (step.omitted_recent?.length)
+    heading.append(node("small", "최근 대화 " + step.omitted_recent.join(", ") + "번 제외 · 이번 질문만"));
+  heading.append(memoryTags(step));
   if (step.assessment) {
     const a = step.assessment;
     const summary = !a.estimate ? "정서 평가 없음"
-      : a.error == null ? "예측 없음" : "예측 오차 " + errorScore(a);
+      : a.error == null ? "예측 없음" : "예측 오차 " + thresholdScore(a.error, a.threshold);
     heading.append(node("span", summary, "briefError"));
   }
   if (step.thought) heading.append(node("span", step.thought, "excerpt"));
@@ -461,20 +538,27 @@ function inferenceStep(step) {
   }
   if (step.status === "ok") appendForecast(el, step);
   const limit = limits[step.finish_only_reason];
+  const times = [["입력 처리", step.prompt_ns], ["생성", step.generation_ns]]
+    .filter(([, ns]) => Number.isFinite(ns)).map(([label, ns]) => label + " " + score(ns / 1e6) + "ms");
   el.append(value({
     ...(step.model ? { "요청한 추론 모델": step.model } : {}),
     ...(limit ? { "선택 제한": limit } : {}),
+    ...(typeof step.social_need_in_prompt === "boolean" ? {
+      "교류 필요도 입력": step.social_need_in_prompt ? "전달" : "가림",
+    } : {}),
+    ...(step.prior_same_thoughts ? {
+      "직전 속생각": `같은 문장 ${step.prior_same_thoughts}회 연속`
+        + (step.repetition_in_prompt === false ? " · 횟수 가림" : " · 횟수 전달"),
+    } : {}),
     ...(step.status === "ok" ? { "모델이 보고한 부담": step.burden ?? "보고 없음" } : {}),
-    "토큰": `입력 ${step.prompt_tokens ?? "기록 없음"} · 생성 ${step.generated_tokens ?? "기록 없음"}`,
+    "토큰": `입력 ${step.prompt_tokens ?? "기록 없음"} · 생성 ${step.generated_tokens ?? "기록 없음"}`
+      + (Number.isInteger(step.cached_tokens) ? ` · 입력 재사용 ${step.cached_tokens}` : ""),
+    ...(times.length ? { "모델 처리 시간": times.join(" · ") } : {}),
   }));
   if (step.memories.length) {
-    const memories = step.memories.map(memory => ({
-      ...(memory.memory_id ? { "기억 ID": memory.memory_id } : {}), "모델에 보낸 내용": memory.text,
-      ...(memory.original_text ? { "보관 원문": memory.original_text } : {}),
-    }));
-    el.append(readButton("추론 " + step.index + " · 사건 기억과 일기", memories, `사건 기억과 일기 ${step.memories.length}건 보기`));
+    el.append(readButton("추론 " + step.index + " · 사건 기억·일기·메모", () => memoryDetails(step.memories), `사건 기억·일기·메모 ${step.memories.length}건 보기`));
   } else if (step.initial_context && step.status === "ok") {
-    el.append(node("small", "이번 추론에 포함된 사건 기억과 일기 0건"));
+    el.append(node("small", "이번 추론에 포함된 사건 기억·일기·메모 0건"));
   }
   const input = step.initial_context;
   if (input) {

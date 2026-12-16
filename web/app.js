@@ -62,6 +62,7 @@ const labels = {
   valence: "유쾌도",
   arousal: "각성",
   fatigue: "피로",
+  social_need: "교류 필요도",
   surprise: "예측 오차",
   body_before_reasoning: "추론 전",
   body_after_reasoning: "추론 후",
@@ -105,7 +106,8 @@ function readButton(title, data, caption = "전체 보기") {
   const button = node("button", caption, "read");
   button.onclick = () => {
     setText("readerTitle", title);
-    $("readerBody").replaceChildren(data instanceof Node ? data : value(data));
+    const content = typeof data === "function" ? data() : data;
+    $("readerBody").replaceChildren(content instanceof Node ? content : value(content));
     $("reader").showModal();
     $("readerBody").scrollTop = 0;
   };
@@ -149,7 +151,8 @@ async function api(path, data, headers = {}) {
       method: "POST",
       headers: { "X-Baby": key, "Content-Type": data instanceof Blob ? "application/zip" : "application/json", ...headers },
       body: data instanceof Blob ? data : JSON.stringify(data),
-      signal: ["backup", "restore", "reset", "remove"].includes(path) ? undefined : AbortSignal.timeout(path === "export" ? 120000 : 15000),
+      signal: ["backup", "restore", "reset", "remove", "gguf-import"].includes(path) ? undefined
+        : AbortSignal.timeout(path === "export" ? 120000 : path === "gguf-select" ? 20000 : 15000),
     });
   } catch {
     throw new Error("응답을 받지 못했어요. Baby 실행 창이 열려 있는지 확인해 주세요.");
@@ -210,6 +213,7 @@ $("thread").onscroll = () => {
   if (following) $("latest").hidden = true;
 };
 let checkingModels = false;
+let importingGGUF = false;
 function controls() {
   const active = connected && current?.phase === "running" && !busy;
   $("send").disabled = !active || !$("message").value.trim();
@@ -219,13 +223,16 @@ function controls() {
   $("stopStep").disabled = $("cancel").disabled = !active || current?.cancel;
   $("message").readOnly = current?.phase !== "running";
   $("observe").disabled = busy;
+  $("recentExperiment").inert = busy;
   recordControls();
   storageControls();
   settingControls();
-  $("prepareModel").hidden = !["ready", "running"].includes(current?.phase) || !!current?.remote;
-  $("prepareModel").disabled = !connected || busy || checkingModels || !!current?.installing;
+  $("gguf").hidden = !["ready", "running"].includes(current?.phase) || !current?.local_models;
+  $("gguf").disabled = !connected || busy || checkingModels || !!current?.installing || (active && current.model_pending);
+  $("prepareModel").hidden = $("gguf").hidden || !!current?.model_choice;
+  $("prepareModel").disabled = $("gguf").disabled;
   $("refreshModel").hidden = current?.phase !== "running" || !current.state.automatic_model;
-  $("refreshModel").disabled = current?.installing || !active || !!current?.activity || !!current?.pending.length;
+  $("refreshModel").disabled = $("gguf").disabled || !active || !!current?.activity || !!current?.pending.length;
   for (const id of ["sleepBtn", "eyesBtn"]) {
     $(id).hidden = current?.phase !== "running";
     $(id).disabled = !active || !!current?.pending.length;
@@ -261,8 +268,16 @@ function render(data) {
   $("unsent").hidden = phase !== "failed" || !pending.length;
   if (!$("unsent").hidden && !$("unsent").lastElementChild.childElementCount)
     $("unsent").lastElementChild.replaceChildren(value(pending));
-  $("modelInstallNote").hidden = !data.install_note;
-  setText("modelInstallNote", data.install_note || "");
+  const modelNotes = [data.install_note];
+  if (importingGGUF && !$("modelDialog").open) modelNotes.push("GGUF 등록이 끝날 때까지 이 탭을 열어 두세요.");
+  if (data.model_pending && !data.installing && ["ready", "loading", "running"].includes(phase)) {
+    const when = phase === "running" ? "다음 작업 전에 적용" : "시작할 때 적용";
+    modelNotes.push(when + " · " + (data.model_choice || "기본 모델 설정"));
+  }
+  $("modelInstallNote").hidden = !modelNotes.some(Boolean);
+  setText("modelInstallNote", modelNotes.filter(Boolean).join("\n"));
+  if ($("modelDialog").open && data.installing && $("modelProgress").textContent)
+    setText("modelProgress", data.install_note + "\n이 창을 닫아도 돼요. 완료될 때까지 탭은 열어 두세요.");
   renderLifecycle(data);
   if (stateChanged) {
     renderState(state);
@@ -270,6 +285,7 @@ function render(data) {
   }
   const before = t.lastElementChild;
   data.events.forEach(appendEvent);
+  if (data.events.length) syncTrendLink();
   renderProgress(data);
   $("empty").hidden = !live || !!t.childElementCount;
   if (live && !wasLive) {
@@ -427,22 +443,27 @@ async function act(action, extra = {}) {
     controls();
   }
 }
-$("start").onclick = () => act("start", { version: current.version, observe: $("observe").checked });
-$("quit").onclick = () =>
+$("start").onclick = () => act("start", {
+  version: current.version, observe: $("observe").checked, omit_recent: omittedTurns(),
+});
+$("quit").onclick = () => {
+  let note = "Baby를 계속 실행하려면 이 탭만 닫으세요.";
+  if (importingGGUF) note = "종료하거나 이 탭을 닫으면 GGUF 등록이 중단될 수 있어요.";
+  else if (current?.installing) note = "종료하면 진행 중인 모델 설치가 중단될 수 있어요.";
+  else if (current?.phase === "failed") note = "필요한 오류 내용과 대화를 복사했는지 확인해 주세요.";
   dialog(
     "Baby를 종료할까요?",
     [
       current?.phase === "running" ? "이미 받은 메시지까지 처리한 뒤 종료해요." : "",
       $("message").value ? "작성 중인 글은 사라져요. 필요한 내용은 먼저 복사해 주세요." : "",
-      current?.phase === "failed"
-        ? "필요한 오류 내용과 대화를 복사했는지 확인해 주세요."
-        : "Baby를 계속 실행하려면 이 탭만 닫으세요.",
+      note,
     ]
       .filter(Boolean)
       .join("\n\n"),
     "종료하기",
     () => act("quit"),
   );
+};
 $("latestStep").onclick = $("liveTrace").onclick = () => jumpToTrace(current.turn, true);
 $("stopStep").onclick = $("cancel").onclick = () => act("cancel", { turn: current.turn });
 $("sleepBtn").onclick = () => act("send", { text: current.state.body_state.asleep ? "/일어나" : "/자자" });
@@ -454,7 +475,7 @@ $("prepareModel").onclick = async () => {
     if (!["ready", "running"].includes(current.phase) || $("dialog").open) return;
     if (names.length) {
       dialog("추론 모델을 받을까요?", names.join("\n") +
-        "\n\n이 컴퓨터의 Ollama에 설치합니다. 모델 크기에 따라 수 GB에서 수십 GB의 디스크 공간이 필요해요.",
+        "\n\n이 컴퓨터의 Ollama에 설치합니다. 모델 크기에 따라 수 GB에서 수십 GB의 디스크 공간이 필요해요.\n설치가 끝나면 다음 작업부터 적용해요.",
         "다운로드", () => act("prepare_models", { names }));
     } else {
       dialog("추론 모델 준비 완료", "이 장비에서 쓸 추론 모델이 모두 설치돼 있어요.", "닫기");

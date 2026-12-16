@@ -23,6 +23,31 @@ function sameSettings(a, b) {
 function loadSettings(values) {
   baseSettings = appliedSettings;
   for (const [key, input] of inputs) input.value = settingValue(key, values);
+  updateExamples();
+}
+function updateExamples() {
+  for (const [key, input] of inputs) {
+    const spec = specs[key], n = input.valueAsNumber;
+    if (spec.min_nonzero) input.setCustomValidity(n > 0 && n < spec.min_nonzero ? spec.hint : "");
+  }
+  const weight = inputs.get("CURRENT_VIEW_WEIGHT");
+  if (weight && !weight.disabled) {
+    const n = weight.valueAsNumber;
+    setText("blendExample", weight.validity.valid ? blendLabel(n) : "");
+    $("blendNote").hidden = !weight.validity.valid || n === 0 || n === 1;
+  }
+  const gain = inputs.get("SURPRISE_ENCODING_GAIN"), threshold = inputs.get("LEARNING_THRESHOLD");
+  if (gain && threshold) {
+    // 기쁨 1을 예측하고 슬픔 1로 반응한 예시. 나머지 감정은 모두 0이다.
+    const predictedWeight = gain.valueAsNumber;
+    const valid = gain.validity.valid && threshold.validity.valid;
+    const learns = valid && 2 / 3 > threshold.valueAsNumber;
+    setText("gainFormula", learns
+      ? `반응(−1) × ${score(100 * (1 - predictedWeight))}% + 예측(+1) × ${score(100 * predictedWeight)}%` : "");
+    setText("gainExample", !valid ? "" : learns
+      ? "저장할 유쾌도 " + score(-1 + 2 * predictedWeight)
+      : "오차가 기준을 넘지 않아 정서 기억을 갱신하지 않아요.");
+  }
 }
 function buildSettings() {
   for (const [key, spec] of Object.entries(specs)) {
@@ -49,6 +74,25 @@ function buildSettings() {
     const currentValue = node("small");
     currentValue.id = "now-" + key;
     row.append(label, input, currentValue, hint);
+    if ((key === "CURRENT_VIEW_WEIGHT" && !spec.fixed_hint) || key === "SURPRISE_ENCODING_GAIN") {
+      const note = node("div", null, "example");
+      const example = node("strong");
+      const blend = key === "CURRENT_VIEW_WEIGHT";
+      example.id = blend ? "blendExample" : "gainExample";
+      example.setAttribute("aria-live", "polite");
+      input.setAttribute("aria-describedby", hint.id + " " + currentValue.id + " " + example.id);
+      if (blend) {
+        const detail = node("div", "두 입력 모두 이번 말을 포함해요. 두 입력의 벡터를 섞어 정서 기억을 한 번 검색해요.");
+        detail.id = "blendNote";
+        note.append(example, detail);
+      } else {
+        const formula = node("div");
+        formula.id = "gainFormula";
+        note.append(node("div", "기쁨 1(유쾌도 +1)을 예상했는데 슬픔 1(−1)로 반응했다면"),
+          node("div", "예측 오차 = (1 + 1 + 0) ÷ 3 = 2/3"), formula, example);
+      }
+      row.append(note);
+    }
     if (key === "SLEEP_SPEED") {
       const rates = node("div", null, "rates");
       for (const speed of [1, 5, 20]) {
@@ -63,7 +107,46 @@ function buildSettings() {
     inputs.set(key, input);
   }
 }
+function omittedTurns() {
+  return Array.from($("recentTurns").querySelectorAll("input:checked"), input => Number(input.value));
+}
+function showOmissions() {
+  const n = omittedTurns().length, total = $("recentTurns").childElementCount;
+  $("omitAll").checked = n > 0 && n === total;
+  $("omitAll").indeterminate = n > 0 && n < total;
+  $("recentExperiment").querySelector("summary").textContent =
+    "첫 질문에서 최근 대화 제외" + (n ? ` · ${n}/${total}건` : "");
+  $("screenHint").hidden = !n || !$("observe").checked;
+}
+$("observe").onchange = $("recentTurns").onchange = showOmissions;
+$("recentExperiment").ontoggle = () => {
+  if ($("recentExperiment").open) $("setup").scrollIntoView({ block: "nearest" });
+};
+$("omitAll").onchange = () => {
+  for (const input of $("recentTurns").querySelectorAll("input")) input.checked = $("omitAll").checked;
+  showOmissions();
+};
+let recentPreview;
+function renderRecent(turns) {
+  // 다른 기억만 초기화했다면 선택을 유지한다. 문답이나 순서가 달라지면 다시 고른다.
+  const preview = JSON.stringify(turns);
+  if (preview === recentPreview) return showOmissions();
+  recentPreview = preview;
+  $("recentExperiment").hidden = !turns.length;
+  $("omitAll").parentElement.hidden = turns.length < 2;
+  $("recentTurns").replaceChildren(...turns.map((turn, index) => {
+    const label = node("label"), input = node("input");
+    input.type = "checkbox";
+    input.value = index + 1;
+    const text = [`${index + 1}번 · ${turn.time}`, turn.dad && "나 · " + turn.dad,
+      turn.notice || (turn.baby && "Baby · " + turn.baby), turn.thought && "속생각 · " + turn.thought];
+    label.append(input, node("span", text.filter(Boolean).join("\n")));
+    return label;
+  }));
+  showOmissions();
+}
 function renderSettings(data) {
+  if (data.recent) renderRecent(data.recent);
   if (data.controls) specs = data.controls;
   const ready = Object.keys(specs).length > 0;
   $("settingsForm").hidden = !ready;
@@ -87,7 +170,8 @@ function renderSettings(data) {
   }
   for (const key of inputs.keys()) {
     const s = specs[key];
-    setText("now-" + key, s.fixed_hint ? `저장된 비중 ${settingValue(key, appliedSettings)}` : `적용 ${settingValue(key, appliedSettings)} · 기본 ${s.default} · 범위 ${s.min}~${s.max}`);
+    const range = s.min_nonzero ? `0 또는 ${s.min_nonzero}~${s.max}` : `${s.min}~${s.max}`;
+    setText("now-" + key, s.fixed_hint ? `저장된 비중 ${settingValue(key, appliedSettings)}` : `적용 ${settingValue(key, appliedSettings)} · 기본 ${s.default} · 범위 ${range}`);
   }
   for (const [name, section] of groups) {
     const changed = Object.entries(specs).filter(([key, s]) =>
@@ -121,7 +205,7 @@ function settingControls() {
     stale ? "다른 탭에서 값이 바뀌었어요. 적용값을 다시 불러온 뒤 수정해 주세요." :
     current.settings_error || (dirty ? "아직 적용하지 않은 변경이 있어요." : ""));
 }
-$("settingsForm").oninput = settingControls;
+$("settingsForm").oninput = () => { updateExamples(); settingControls(); };
 $("defaults").onclick = () => { loadSettings({}); settingControls(); };
 $("revert").onclick = () => { loadSettings(appliedSettings); settingControls(); };
 $("settingsForm").onsubmit = (e) => {

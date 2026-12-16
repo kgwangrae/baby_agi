@@ -134,10 +134,9 @@ $("preview").onclick = async () => {
   try {
     const data = await api("preview", {});
     if (current.phase !== "ready" || current.version !== version) return clearPreview();
-    const names = { hot: "사건 기억", cold: "장기 보관 기억", emotion: "정서 기억" };
     for (const row of data.rows) {
       const card = node("article", null, "record");
-      card.append(node("small", names[row.label] + " · " + row.id), node("div", row.document));
+      card.append(node("small", storageLabel(row.label) + " · " + row.id), node("div", row.document));
       $("targets").append(card);
     }
     revision = data.revision;

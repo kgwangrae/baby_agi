@@ -36,9 +36,55 @@ GROUPS = {
             "rest", "자율 사고 기준 간격(초)", 240.0, 30, 3600,
             "짧을수록 생각이나 꿈이 시작될 확률이 커집니다. 사고 여력이 최대이고 기억 정리가 없을 때 기본값이면 15초에 약 6%입니다.",
         ),
+        "REPETITION_IN_PROMPT": Field(
+            "reasoning", "같은 생각을 연달아 한 횟수 전달", 1, 0, 1,
+            "꿈이나 자발적 사고에서 같은 속생각이 두 번 이상 이어지면 다음 추론에 횟수를 알려 줍니다. 0이면 활동에만 기록합니다.",
+        ),
         "REASONING_FATIGUE_COST": Field(
             "body", "추론 한 번의 피로 비용", 0.005, 0, 0.1,
             "꿈과 실패한 호출에도 듭니다.",
+        ),
+    },
+    "교류 필요도": {
+        "SOCIAL_NEED_HALF_LIFE": Field(
+            "body", "교류 필요도가 0에서 0.5로 오르는 시간(초)", 7200.0, 1, 86400,
+            "깨어 있는 동안 문답 없이 이만큼 더 지나면 0.5에서 0.75로 오릅니다. 혼자 작업한 시간도 포함합니다.",
+        ),
+        "SOCIAL_RELIEF_FRACTION": Field(
+            "body", "문답 한 번에 교류 필요도가 줄어드는 비율", 0.5, 0, 1,
+            "깨어 있을 때 사용자의 말에 답한 경우만 셉니다. 0.5이면 필요도가 0.8에서 0.4로 줄어듭니다.",
+        ),
+        "SOCIAL_NEED_IN_PROMPT": Field(
+            "body", "추론에 교류 필요도 전달", 1, 0, 1,
+            "1이면 현재 수치를 알려 줍니다. 0으로 가려도 필요도는 계속 변하고 기록됩니다.",
+        ),
+    },
+    "한 작업의 추론 한도": {
+        "MAX_REASONING_CALLS": Field(
+            "reasoning", "최대 추론 횟수", 12, 1, 24,
+            "대화 한 차례, 꿈이나 자발적 회상 한 번에 적용합니다. 마지막 추론은 마무리만 하므로 1회로 두면 도구 사용과 추가 회상을 할 수 없습니다.",
+        ),
+        "MAX_TURN_SECONDS": Field(
+            "reasoning", "작업 시간(초)", 300.0, 5, 600,
+            "첫 추론을 준비할 때부터 잽니다. 시간이 다 되면 추가 추론과 도구 실행을 멈춥니다.",
+        ),
+        "MAX_CALL_TOKENS": Field(
+            "reasoning", "추론 한 번의 생성 상한(토큰)", 2_048, 128, 4_096,
+            "속생각과 답변, 도구 요청을 합친 길이입니다. 잘린 요청은 실행하지 않습니다. 기억 정리에는 적용하지 않습니다.",
+        ),
+    },
+    "모델 입력과 대기": {
+        "NUM_CTX": Field(
+            "reasoning", "문맥 상한(토큰)", 0, 0, 32768,
+            "0은 Ollama 설정을 따릅니다. 직접 비교할 때는 2048~32768을 입력하세요. 입력과 생성이 함께 쓰는 공간이며, 크게 잡으면 메모리가 더 필요합니다.",
+        ),
+        "REQ_TIMEOUT": Field(
+            "reasoning", "추론 응답 대기(초)", 35.0, 5, 300,
+            "모델 적재와 입력 처리도 포함합니다. 작업에 남은 시간과 이 값 중 짧은 쪽을 적용합니다.",
+        ),
+        "COMPRESS_TIMEOUT": Field(
+            "reasoning", "기억 정리 응답 대기(초)", 15.0, 5, 300,
+            "정리와 재정리의 모델 응답을 기다립니다. 시간이나 생성 한도에 걸리면 원래 기억을 유지합니다.",
         ),
     },
     "사건 회상": {
@@ -76,7 +122,7 @@ GROUPS = {
         ),
         "CURRENT_VIEW_WEIGHT": Field(
             "emotion", "이번 상황을 따로 읽는 비중", 0.5, 0, 1,
-            "0이면 사건과 함께 한 번, 1이면 떠오른 사건을 빼고 한 번 읽습니다. 중간값이면 두 입력을 함께 처리합니다.",
+            "짧은 지적이 긴 회상에 묻히는지 봅니다. 말을 듣고 사건이 떠올랐을 때 정서 기억 검색에 쓰는 비중입니다. 답변 모델에는 사건을 그대로 보냅니다.",
         ),
         "MOMENTUM_WEIGHT": Field(
             "emotion", "직전 정서의 비중", 0.15, 0, 1,
@@ -90,11 +136,11 @@ GROUPS = {
     "정서 학습": {
         "LEARNING_THRESHOLD": Field(
             "emotion", "정서 기억을 갱신할 오차 기준", 0.3, 0, 1,
-            "외부 경험을 예측과 비교한 오차가 이 값을 넘어야 기록합니다. 낮추면 작은 차이도 남습니다.",
+            "말이나 도구 결과에 대한 예측 오차가 이 값을 넘어야 기록합니다. 낮추면 작은 차이도 남습니다. 속생각만으로 정서 기억을 갱신하지 않습니다.",
         ),
         "SURPRISE_ENCODING_GAIN": Field(
             "emotion", "기록할 때 예측에 주는 비중", 0.35, 0, 1,
-            "0이면 기억에서 추정한 유쾌도를, 1이면 예측에서 환산한 값을 씁니다.",
+            "기대가 달랐을 때 같은 경험을 어떻게 기억할지 비교합니다. 0이면 기억에서 추정한 유쾌도를, 1이면 예측에서 환산한 값을 씁니다.",
         ),
     },
     "쉴 때의 정서": {
@@ -120,17 +166,24 @@ def saved_conditions(values: dict) -> list[str]:
     ]
 
 
-def controls(body, emotion, memory, rest) -> tuple[dict, dict]:
-    objects = dict(body=body, emotion=emotion, memory=memory, rest=rest)
+def controls(body, emotion, memory, rest, reasoning) -> tuple[dict, dict]:
+    objects = dict(body=body, emotion=emotion, memory=memory, rest=rest, reasoning=reasoning)
     owners, specs = {}, {}
     for group, fields in GROUPS.items():
         for key, field in fields.items():
             owners[key] = objects[field.owner]
             specs[key] = dict(group=group, label=field.label, min=field.minimum, max=field.maximum,
                               hint=field.hint, integer=type(field.default) is int, default=field.default)
+    # 0은 모델의 기본 문맥을 쓰는 값이며, 직접 지정하는 범위와 구분한다.
+    specs["NUM_CTX"]["min_nonzero"] = 2048
     mode = embedding_mode(emotion=True)
     if mode != "blend":
-        specs["CURRENT_VIEW_WEIGHT"]["fixed_hint"] = f"AGI_EMOTION_VIEW={mode} 설정을 따릅니다."
+        effect = {
+            "without_retrieved": "떠오른 사건을 뺀 입력으로만 정서 기억을 찾습니다.",
+            "compact": "떠오른 사건과 함께 읽은 발췌문으로 정서 기억을 찾습니다.",
+            "raw": "발췌 전 원문으로 정서 기억을 찾습니다.",
+        }[mode]
+        specs["CURRENT_VIEW_WEIGHT"]["fixed_hint"] = f"AGI_EMOTION_VIEW={mode} · {effect}"
     return owners, specs
 
 
@@ -143,6 +196,8 @@ def checked(values: Any, specs: dict) -> dict[str, float]:
             raise ValueError(f'{spec["label"]}에 {spec["min"]}~{spec["max"]} 사이의 수를 입력해 주세요.')
         if spec.get("integer") and type(value) is not int:
             raise ValueError(f'{spec["label"]}에는 정수를 입력해 주세요.')
+        if value and value < spec.get("min_nonzero", spec["min"]):
+            raise ValueError(spec["hint"])
     return dict(values)
 
 

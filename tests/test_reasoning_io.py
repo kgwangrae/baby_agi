@@ -1,13 +1,18 @@
 import io
 import json
+import os
 import unittest
 from unittest.mock import patch
 
+from body import BodyState
 from reasoning import ReasoningEngine
+from tools import calculate_math
 
 
 class ReasoningInputTests(unittest.TestCase):
-    def request_payload(self, memories, **kwargs):
+    def request_payload(
+        self, memories, *, user_message="928498981 - 77711 * exp(50)?", previous_thought="", visual_summary="", **kwargs,
+    ):
         captured = []
 
         def respond(request, *, data, timeout):
@@ -16,10 +21,71 @@ class ReasoningInputTests(unittest.TestCase):
 
         with patch("urllib.request.urlopen", side_effect=respond):
             ReasoningEngine().process(
-                "<EKMAN:JOY | VAL:0.37 | ARO:0.63>", "", memories,
-                "928498981 - 77711 * exp(50)?", "", **kwargs,
+                "<EKMAN:JOY | VAL:0.37 | ARO:0.63>", visual_summary, memories,
+                user_message, previous_thought, **kwargs,
             )
         return captured[0]
+
+    def test_changing_language_time_and_state_preserves_the_mode_and_tool_prefix(self):
+        messages = []
+        for phrase, language, clock, mood in (
+            ("누구야?", "Korean", "10:21:33", 0.5),
+            ("Who are you?", "English", "11:03:07", -0.5),
+        ):
+            with patch("reasoning.time.strftime", return_value=clock):
+                rows = self.request_payload(
+                    ["기억"], user_message=phrase, current_mood=mood,
+                    facts_context="수첩 " + phrase, body_state_context="몸 " + clock,
+                    previous_thought="생각 " + clock, visual_summary="관찰 " + clock, recent_context="대화 " + clock,
+                )["messages"]
+            system, request = (row["content"] for row in rows)
+            for field in (f"mostly {language}", f"Current Time: {clock}", "몸 " + clock, "수첩 " + phrase, "생각 " + clock,
+                          "관찰 " + clock, "대화 " + clock, "기억"):
+                self.assertIn(field, system)
+            self.assertIn(phrase, request)
+            messages.append(system)
+        shared = os.path.commonprefix(messages)
+        for name in ("write_fact", "write_note", "search_notes", "read_note", "discard_note",
+                     "write_diary_file", "read_diary_file", "list_diary_files", "calculate_math", "recall_query"):
+            self.assertIn(name, shared)
+        dream = self.request_payload(["잠결에 떠오른 장면"], user_message="", is_dream=True)["messages"][0]["content"]
+        self.assertIn("잠결에 떠오른 장면", dream)
+        self.assertIn("calculate_math", dream)
+        self.assertNotIn("write_note", dream)
+
+    def test_hidden_social_need_cannot_return_through_a_previous_step_or_consolidation(self):
+        body = BodyState(social_need=0.738)
+        body.SOCIAL_NEED_IN_PROMPT = True
+        summary = ReasoningEngine(body_state=body)._build_compress_system_prompt()
+        self.assertNotIn("0.738", summary)
+        self.assertNotIn("write_note", summary)
+        previous = {"body_after_reasoning": {"social_need": 0.843, "fatigue": 0.723}}
+        for show in (False, True):
+            body.SOCIAL_NEED_IN_PROMPT = show
+            payload = self.request_payload([], body_state_context=body.to_prompt_context(), previous_experience=previous)
+            prompt = payload["messages"][0]["content"]
+            self.assertEqual("0.738" in prompt, show)
+            self.assertNotIn("0.843", prompt)
+            self.assertIn("0.723", prompt)
+        self.assertEqual(previous["body_after_reasoning"]["social_need"], 0.843)
+
+    def test_note_results_are_sent_once_without_repeating_superseded_writes(self):
+        key = "n0123456789"
+        old = {"id": key, "title": "지운 제목", "text": "예전 내용"}
+        saved = dict(name="write_note", status="success", args=old, result=f"Updated note {key}.")
+        for name in ("read_note", "search_notes"):
+            with self.subTest(name=name):
+                page = "[기록]\n현재 글"
+                read = dict(name=name, status="success", result=page)
+                payload = self.request_payload([page], same_turn=True, tool_feedback=[saved, read])
+                prompt = payload["messages"][0]["content"]
+                self.assertEqual(prompt.count("현재 글"), 1)
+                self.assertIn(saved["result"], prompt)
+                self.assertNotIn("지운 제목", prompt)
+                self.assertNotIn("예전 내용", prompt)
+        self.assertEqual(saved["args"]["text"], "예전 내용")
+        failed = dict(saved, status="unknown")
+        self.assertEqual(ReasoningEngine.experience_for_prompt(failed)["args"], old)
 
     def test_relationship_in_notes_reaches_prompt_without_a_fixed_parent(self):
         for relationship in ("엄마", "선생님"):
@@ -96,6 +162,211 @@ class ReasoningInputTests(unittest.TestCase):
             self.assertEqual(system.count(json.dumps(result, ensure_ascii=False)), 1)
         self.assertEqual(previous["tool_result"], results[-1])
 
+    def test_complete_calculator_numbers_reach_followup_and_recovery_once(self):
+        for expression in ("2**3000", "-(2**4095)", "exp(50)"):
+            result = calculate_math(expression, raise_errors=True)
+            record = dict(name="calculate_math", args={"expression": expression}, status="success", result=result)
+            for same_turn in (True, False):
+                with self.subTest(expression=expression, same_turn=same_turn):
+                    previous = dict(model_read=False, tool_result=record)
+                    original = json.dumps(previous, sort_keys=True)
+                    payload = self.request_payload(
+                        [], same_turn=same_turn, previous_experience=previous,
+                        tool_feedback=[record] if same_turn else None,
+                    )
+                    system = payload["messages"][0]["content"]
+                    self.assertEqual(system.count(json.dumps(record, ensure_ascii=False)), 1)
+                    self.assertEqual(json.dumps(previous, sort_keys=True), original)
+
+    def test_calculator_exception_does_not_expand_other_tool_text(self):
+        number = calculate_math("2**3000", raise_errors=True)
+        for name, status, result in (
+            ("calculate_math", "error", number),
+            ("unknown_tool", "success", number),
+            ("calculate_math", "success", "설명" * 500),
+            ("calculate_math", "success", str(2**4096)),
+            ("calculate_math", "success", "9" * 5000),
+        ):
+            with self.subTest(name=name, status=status, length=len(result)):
+                original = dict(name=name, status=status, result=result)
+                view = ReasoningEngine.experience_for_prompt(original)
+                self.assertNotEqual(view["result"], result)
+                self.assertIn("[excerpt; full length", view["result"])
+                self.assertEqual(original["result"], result)
+        diary = dict(name="read_diary_file", status="success", result="2026-12-14, next_offset: 904\n" + number)
+        self.assertEqual(ReasoningEngine.experience_for_prompt(diary)["result"], diary["result"].splitlines()[0])
+
+    def test_request_limits_are_logged_without_sending_trace_fields_to_ollama(self):
+        engine = ReasoningEngine()
+        for context in (0, 8192):
+            for purpose in ("reasoning", "consolidation", "cold_review"):
+                with self.subTest(context=context, purpose=purpose):
+                    engine.NUM_CTX = context
+                    events, sent = {}, {}
+                    engine.trace = events.__setitem__
+
+                    def respond(request, *, data, timeout):
+                        sent.update(payload=json.loads(data), timeout=timeout)
+                        content = '{"response":"ok"}' if purpose == "reasoning" else "가람은 이번 달부터 원 단위다."
+                        return io.BytesIO(json.dumps(dict(done=True, message=dict(content=content))).encode())
+
+                    with (patch("urllib.request.urlopen", side_effect=respond),
+                          patch("model_profiles.runtime_snapshot", return_value={"phase": "after_response", "status": "error"})):
+                        if purpose == "reasoning":
+                            engine.process("", "", [], "확인", "", timeout=1.25, max_tokens=512)
+                        else:
+                            engine.compress_memories("장부 기록", review_perspective="현재" if purpose == "cold_review" else None)
+                    payload, event = sent["payload"], events["model_request"]
+                    self.assertEqual(event["purpose"], purpose)
+                    self.assertEqual(event["timeout_seconds"], sent["timeout"])
+                    self.assertEqual(sent["timeout"], 1.25 if purpose == "reasoning" else engine.COMPRESS_TIMEOUT)
+                    self.assertEqual(event["requested_context_tokens"], context or None)
+                    self.assertEqual(event["input_chars"], sum(len(row["content"]) for row in payload["messages"]))
+                    self.assertEqual(payload["options"].get("num_ctx"), context or None)
+                    self.assertEqual(payload["options"]["num_predict"], 512 if purpose == "reasoning" else engine.COMPRESS_MAX_TOKENS)
+                    for key in ("timeout_seconds", "requested_context_tokens", "input_chars"):
+                        self.assertNotIn(key, payload)
+
+    def test_prompt_cache_metrics_distinguish_zero_from_unsupported(self):
+        for cached, expected in ((None, None), (0, 0), (18, 18), (True, None), (-1, None)):
+            reply = dict(done=True, message=dict(content='{"response":"ok"}'), prompt_eval_duration=1000)
+            if cached is not None:
+                reply["prompt_eval_cached_count"] = cached
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+                result = ReasoningEngine().process("", "", [], "확인", "")
+            self.assertEqual((result.cached_tokens, result.prompt_ns, result.generation_ns), (expected, 1000, None))
+
+    def test_runtime_samples_follow_responses_once_per_model_and_context(self):
+        engine = ReasoningEngine()
+        engine.NUM_CTX = 0
+        events = []
+
+        def run(purpose="reasoning", *, length=False):
+            content = '{"response":"ok"}' if purpose == "reasoning" else "가람은 이번 달부터 원 단위다."
+            reply = dict(done=True, message=dict(content=content), done_reason="length" if length else "stop")
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+                if purpose == "reasoning":
+                    return engine.process("", "", [], "확인", "")
+                return engine.compress_memories("장부 기록", review_perspective="현재" if purpose == "cold_review" else None)
+
+        with patch("model_profiles.runtime_snapshot", side_effect=[
+            dict(phase="after_response", status="loaded", context_length=4096),
+            dict(phase="after_response", status="loaded", context_length=8192),
+            dict(phase="after_response", status="error", error="조회 실패"),
+        ]) as sample:
+            run()
+            sample.assert_not_called()
+            engine.trace = lambda kind, value: events.append((kind, value))
+            run()
+            sample.assert_called_once_with(engine.ollama_chat_url, engine.model_name)
+            run("consolidation")
+            self.assertEqual(sample.call_count, 1)
+            engine.NUM_CTX = 8192
+            self.assertEqual(run("cold_review", length=True), "")
+            self.assertEqual(sample.call_count, 2)
+            run()
+            self.assertEqual(sample.call_count, 2)
+            engine.model_name = "other:latest"
+            run()
+            run()
+            self.assertEqual(sample.call_count, 3)
+        snapshots = [value for kind, value in events if kind == "model_runtime"]
+        self.assertEqual([value["requested_context_tokens"] for value in snapshots], [None, 8192, 8192])
+        self.assertEqual([value["status"] for value in snapshots], ["loaded", "loaded", "error"])
+        for index, (kind, value) in enumerate(events):
+            if kind == "model_runtime":
+                self.assertEqual(events[index - 1][0], "model_response")
+
+    def test_autonomous_followup_preserves_the_cue_and_actual_lookup(self):
+        memory_id = "mem_20261214_fixture"
+        document = (
+            "[EPISODE] Screen observation: none | Context: 카피바라를 봤다."
+            " | Expect: JOY=0.37, SAD=0.63, ANG=0.00"
+            " | Thought: 신기했다. | Spoke: 귀엽다."
+        )
+        projected = document.replace(" | Expect: JOY=0.37, SAD=0.63, ANG=0.00", "")
+        note = {"origin": "dream", "goal": "예전 여행이 궁금하다.", "thought": "동물원에 갔던 기억"}
+        related = "[Memory ID: mem_related] 다른 동물을 봤던 경험"
+        for dreaming, label in ((True, "Dream"), (False, "Recall")):
+            with self.subTest(dreaming=dreaming):
+                seed = f"[{label}] [Remembered source: {memory_id}] {document}"
+                first = self.request_payload([], user_message="", flashback_memory=seed, is_dream=dreaming)
+                self.assertIn(projected, first["messages"][1]["content"])
+                self.assertNotIn(" | Expect:", first["messages"][1]["content"])
+                later = self.request_payload(
+                    [related], user_message="", flashback_memory=seed, is_dream=dreaming,
+                    same_turn=True, previous_experience=note, remaining_calls=6,
+                    recall_feedback={"query": "다른 동물", "status": "ok", "source_ids": ["mem_related"]},
+                )
+                system, action = (message["content"] for message in later["messages"])
+                self.assertIn(f"[{label}] [Remembered source: {memory_id}] {projected}", system)
+                self.assertNotIn(memory_id, action)
+                self.assertIn(note["thought"], system)
+                self.assertIn(note["goal"], system)
+                self.assertNotIn('"goal":', system)
+                self.assertIn(related, system)
+                self.assertEqual(note["goal"], "예전 여행이 궁금하다.")
+                self.assertIn("recall_query", system)
+
+    def test_explicit_seed_lookup_does_not_duplicate_or_strip_the_original(self):
+        memory_id = "mem_20261214_fixture"
+        document = (
+            "[EPISODE] Screen observation: none | Context: 이전 사건."
+            " | Expect: JOY=0.2, SAD=0.1, ANG=0.0 | Thought: 기억. | Spoke: 답변."
+        )
+        record = (
+            f"[Memory ID: {memory_id}] [VIVID/episode: 20261214_010101] "
+            "(Source: experience, Recency: now) " + document
+        )
+        payload = self.request_payload(
+            [record], user_message="", is_dream=True, same_turn=True,
+            flashback_memory=f"[Dream] [Remembered source: {memory_id}] {document}",
+            recall_feedback={"query": memory_id, "status": "ok", "source_ids": [memory_id]},
+            previous_experience={"origin": "dream", "goal": "Self-directed recall", "thought": "다시 찾아봤다."},
+        )
+        system = payload["messages"][0]["content"]
+        self.assertIn(record, system)
+        self.assertEqual(system.count("[EPISODE] Screen observation: none"), 1)
+        self.assertIn(f"[Dream] [Remembered source: {memory_id}]", system)
+        self.assertNotIn('"goal":', system)
+        self.assertNotIn("Self-directed recall", system)
+
+    def test_autonomous_followup_keeps_actual_tool_results_distinct_from_new_user_input(self):
+        outcomes = [
+            dict(name="calculate_math", args={"expression": "2 + 2"}, status="success", result="4"),
+            dict(name="calculate_math", args={"expression": "1 / 0"}, status="error", result="division by zero"),
+        ]
+        for dreaming in (True, False):
+            for outcome in outcomes:
+                with self.subTest(dreaming=dreaming, status=outcome["status"]):
+                    previous = {"origin": "dream" if dreaming else "thought", "thought": "결과를 확인하자",
+                                "tool_result": outcome}
+                    payload = self.request_payload(
+                        [], user_message="", is_dream=dreaming, same_turn=True,
+                        previous_experience=previous, tool_feedback=[outcome],
+                    )
+                    system, action = (message["content"] for message in payload["messages"])
+                    self.assertEqual(system.count(json.dumps(outcome, ensure_ascii=False)), 1)
+                    self.assertIn(previous["thought"], system)
+                    self.assertIn("전달된 결과", action)
+                    self.assertIn("사용자 메시지나 화면 관찰", action)
+                    self.assertNotIn("새로운 관찰은 없습니다", action)
+                    self.assertEqual(previous["tool_result"], outcome)
+
+    def test_seedless_thought_and_screen_observation_are_distinct(self):
+        note = {"origin": "thought", "goal": "스스로 고른 놀이", "thought": "중간 생각"}
+        thought = self.request_payload([], user_message="", same_turn=True, previous_experience=note)
+        system = thought["messages"][0]["content"]
+        self.assertIn(note["thought"], system)
+        self.assertNotIn('"goal":', system)
+        self.assertNotIn("EARLIER RECALL", system)
+        observation = self.request_payload(
+            [], user_message="", visual_summary="바뀐 화면", is_silence_event=True,
+            same_turn=True, previous_experience={"origin": "observation", "goal": "화면 확인"},
+        )
+        self.assertIn('"goal": "화면 확인"', observation["messages"][0]["content"])
+        self.assertIn("바뀐 화면", observation["messages"][0]["content"])
+
 
 class ReasoningOutputTests(unittest.TestCase):
     def test_tool_result_quotation_is_preserved(self):
@@ -128,6 +399,9 @@ class ReasoningOutputTests(unittest.TestCase):
             reply = dict(flags, message={"content": summary})
             with self.subTest(flags=flags), patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
                 self.assertEqual(engine.compress_memories("장부 기록", fallback_text="원본"), expected)
+        reply = dict(done=True, message={"content": "기억" * (engine.MAX_COMPRESSED_MEMORY_CHARS + 1)})
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+            self.assertEqual(engine.compress_memories("장부 기록", fallback_text="원본"), "")
 
     def test_repaired_reply_cannot_acknowledge_a_tool_result(self):
         engine = ReasoningEngine()

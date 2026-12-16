@@ -4,6 +4,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from notes import load_notes
+
 COLLECTIONS = {
     "hot": ("./memory_db", "hot_episodic"),
     "cold": ("./memory_db", "cold_archive"),
@@ -39,6 +41,16 @@ def collection_for(key: str, db_root: Path | None = None):
 
 
 def read_page(key: str, page: int, *, db_root: Path | None = None) -> dict:
+    if key == "notes":
+        # 버린 메모도 백업에 남으므로 보관 상태를 구분해 보여 준다.
+        notes = sorted(load_notes().items(), key=lambda item: item[1]["updated"], reverse=True)
+        rows = []
+        for note_id, note in notes[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]:
+            label = " · ".join(filter(None, (
+                "휴지통" if note["discarded"] else "", note["group"], note["title"], note["updated"], note_id,
+            )))
+            rows.append({"id": label, "text": note["text"]})
+        return {"total": len(notes), "rows": rows}
     if key == "facts":
         facts = read_object("facts.json")
         rows = [{"id": k, "text": str(v)} for k, v in facts.items()]

@@ -48,6 +48,12 @@ p {font-size: .94rem; margin: 10px 0 16px; white-space: pre-wrap; overflow-wrap:
 #setup label {display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer}
 input[type=checkbox] {width: 21px; height: 21px; accent-color: #b7452a; margin: 0}
 #setup p {font-size: .86rem; margin: 6px 0 22px}
+#recentExperiment {text-align: left; margin-bottom: 14px; font-size: .88rem}
+#recentTurns {max-height: 31vh; overflow: auto; margin: 6px 0 12px}
+#recentTurns label {display: flex; align-items: flex-start; padding: 10px 6px; font-weight: 400; border-top: 1px solid var(--line); white-space: pre-wrap}
+#recentTurns input {flex-shrink: 0}
+#recentTurns label:has(:checked) {background: var(--peach)}
+#screenHint {color: #973f26}
 #start {width: 100%; min-height: 52px; font-size: 1.04rem; border-radius: 15px}
 #thread {overflow: auto; flex: 1; padding: 4px 28px 18px; overflow-anchor: none}
 .msg {display: flex; flex-direction: column; align-items: flex-start; margin: 12px 0; gap: 4px}
@@ -155,6 +161,7 @@ dialog::backdrop {background: #19232866}
 /* 긴 자료를 읽는 동안에도 대화와 활동 기록의 위치를 유지한다. */
 .excerpt {display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere}
 .stepHeading {min-width: 0}
+.stepHeading > small {display: block; margin-top: 4px}
 .stepHeading .excerpt, .outcome {font-weight: 400; font-size: .89rem; margin-top: 5px; color: #505962}
 .inference[open] > summary .excerpt {display: none}
 .caption {color: #565f68; font-size: .84rem}
@@ -217,3 +224,39 @@ dialog::backdrop {background: #19232866}
 #storage fieldset {margin: 12px 0; min-width: 0}
 #storage input {max-width: 100%}
 #readerBody canvas, #readerBody input[type=range] {display: block; width: 100%}
+
+#modelDialog {width: min(460px, 94vw); max-height: 90dvh; word-break: keep-all; overflow-wrap: anywhere}
+#modelForm {display: block; padding: 0; border: none; box-shadow: none}
+#modelForm label {display: block; font-weight: 650; margin: 16px 0 6px}
+#modelForm select, #modelFiles {width: 100%; min-width: 0}
+#modelFiles {font: inherit; font-size: .88rem}
+#modelFiles::file-selector-button {padding: 9px 12px; border: 0; border-radius: 10px; margin-right: 10px; cursor: pointer; background: var(--soft); color: var(--ink); font: inherit; font-weight: 650}
+#modelForm small, #modelForm p {display: block; margin-top: 7px; font-size: .9rem}
+.alias {display: flex; align-items: center; gap: 6px; color: var(--muted)}
+.alias input {min-width: 0; flex: 1; padding: 8px; border-radius: 10px; border: 1px solid #adb5bd; font: inherit}
+#modelForm p:empty {display: none}
+#modelForm #modelPolicy {margin: 16px 0; padding: 12px; border-radius: 12px; background: var(--soft)}
+#modelProgress, #fileSize {color: #116b75}
+#modelError:not(:empty) {color: #923b22; margin-bottom: 14px}
+#modelInstallNote {white-space: pre-line; overflow-wrap: anywhere}
+
+.memoryTags:not(:empty) {display: grid; grid-template-columns: auto 1fr; gap: 6px 9px; margin: 8px 0; font-size: .82rem}
+.memoryTags small {font-size: inherit; padding-top: 2px}
+.memoryTags > span {display: flex; flex-wrap: wrap; gap: 4px}
+.memoryTags > span > span {background: var(--soft); color: #38434d; border-radius: 7px; padding: 2px 7px}
+.memoryTags .hot {background: #e8f0fb; color: #244b7c}
+.memoryTags .cold {background: #f0ebff; color: #583693}
+.memoryTags .emotion {background: var(--peach); color: #873919}
+.memoryTags .diary, .memoryTags .diary_index {background: #def4ee; color: #14664e}
+.trend {font-variant-numeric: tabular-nums; word-break: keep-all}
+.legend {display: flex; flex-wrap: wrap; gap: 5px 22px; margin: 6px 0}
+.legend strong {color: #a33c1c}
+.legend strong + strong {color: #116b75}
+.legend strong::before {content: ""; display: inline-block; width: 24px; margin-right: 6px; border-top: 3px solid; vertical-align: middle}
+.legend strong + strong::before {border-top-style: dashed}
+.trend canvas {height: 240px; cursor: crosshair}
+.trend input {margin: 8px 0; accent-color: #1e6571}
+.trendSelection {display: flex; align-items: center; justify-content: space-between; gap: 8px}
+.trendSelection button {flex-shrink: 0; color: #116b75; padding-inline: 0}
+.trend p {font-size: .94rem; color: var(--ink); margin: 8px 0}
+.setting .example {grid-column: 1 / -1; font-size: .88rem; padding: 10px 12px; border-radius: 10px; background: var(--soft); word-break: keep-all}

@@ -36,6 +36,8 @@ memory_db/
 emotion_db/
 facts.json
 facts.json.tmp
+notes.json
+.notes-*.tmp
 backup_memory_*.zip
 baby-state_*.zip
 debug_dumps

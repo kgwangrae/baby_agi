@@ -72,7 +72,7 @@ class ActivityLogTest(unittest.TestCase):
             log.event("tool_assessment", assessment)
             log.event("inference", {
                 "assessment": assessment,
-                "memories": [{"memory_id": "mem_a", "text": "private"}],
+                "memories": [{"memory_id": "mem_a", "storage": "cold", "text": "private"}],
                 "initial_context": {"facts": "private"}, "thought": "note", "prompt_tokens": 12,
             })
             self.assertIn("sources", assessment)  # 같은 평가를 앱에도 보낸다.
@@ -91,6 +91,7 @@ class ActivityLogTest(unittest.TestCase):
             self.assertEqual(review["work"], 1)
             self.assertEqual(inference["work"], 2)
             self.assertEqual(inference["value"]["memory_ids"], ["mem_a"])
+            self.assertEqual(inference["value"]["memory_storage"], ["cold"])
             self.assertEqual(inference["value"]["prompt_tokens"], 12)
             self.assertEqual(inference["value"]["thought"], "note")
 

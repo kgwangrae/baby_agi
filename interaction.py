@@ -1,7 +1,49 @@
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import sys
 import threading
+from typing import NamedTuple
+
+from tools import excerpt, remove_forbidden_han
+
+RECENT_CONTEXT_PATH = Path("recent_context.json")
+RECENT_CONTEXT_MAX_TURNS = 8
+RECENT_CONTEXT_FIELD_CHARS = 200
+
+
+class RecentSelection(NamedTuple):
+    """문답 번호는 시작 화면에서 확인한 대화 목록 안에서만 유효하다."""
+    turns: list[dict[str, str]]
+    omitted: tuple[int, ...]
+
+
+def load_recent_context(file_path: Path = RECENT_CONTEXT_PATH) -> list[dict[str, str]]:
+    try:
+        with file_path.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"Cannot read state file {file_path}: {error}") from error
+
+    if not isinstance(data, list):
+        raise ValueError(f"Expected a JSON array in {file_path}.")
+
+    cleaned_turns: list[dict[str, str]] = []
+    for item in data[-RECENT_CONTEXT_MAX_TURNS:]:
+        if not isinstance(item, dict):
+            continue
+        cleaned_turns.append(
+            {
+                "time": str(item.get("time", ""))[:40],
+                "dad": excerpt(remove_forbidden_han(str(item.get("dad", ""))), RECENT_CONTEXT_FIELD_CHARS),
+                "baby": excerpt(remove_forbidden_han(str(item.get("baby", ""))), RECENT_CONTEXT_FIELD_CHARS),
+                "notice": excerpt(remove_forbidden_han(str(item.get("notice", ""))), RECENT_CONTEXT_FIELD_CHARS),
+                "thought": excerpt(remove_forbidden_han(str(item.get("thought", ""))), RECENT_CONTEXT_FIELD_CHARS),
+            }
+        )
+    return cleaned_turns
 
 
 @contextmanager
@@ -30,6 +72,10 @@ class InputQueue:
         self._closed = False
 
     def requested_settings(self) -> dict | None:
+        return None
+
+    def requested_model(self) -> str | None:
+        """작업 사이에 적용할 로컬 모델명. 빈 문자열이면 원래 선택 기준으로 돌아간다."""
         return None
 
     def report(self, kind: str, value: object) -> None:

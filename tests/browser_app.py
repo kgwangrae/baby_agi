@@ -12,6 +12,7 @@ from unittest.mock import patch
 from playwright.sync_api import expect, sync_playwright
 
 from app import LocalServer
+from experiment import controls
 from web.session import Session
 
 
@@ -35,6 +36,94 @@ class LocalWindow(unittest.TestCase):
 
 
 class StorageScreenTests(LocalWindow):
+    def test_recent_selection_follows_the_preview_and_does_not_delete_turns(self):
+        page = self.page
+        source = Path("recent_context.json")
+        expect(page.locator("#recentExperiment")).to_be_hidden()
+        turns = [dict(dad="가람은 12월부터 원", thought="<b>단위</b>"), dict(dad="요일", baby="월요일")]
+        source.write_text(json.dumps(turns), encoding="utf-8")
+        self.session.reload_saved_state()
+        page.click("#recentExperiment summary")
+        expect(page.locator("#recentTurns")).to_contain_text("<b>단위</b>")
+        page.check("#omitAll")
+        expect(page.locator("#recentExperiment summary")).to_contain_text("2/2")
+        page.locator("#recentTurns input").last.uncheck()
+        page.check("#observe")
+        expect(page.locator("#screenHint")).to_be_visible()
+        self.session.reload_saved_state()
+        page.wait_for_function("version => current.version === version", arg=self.session.state_version)
+        expect(page.locator("#recentTurns input").first).to_be_checked()
+        page.uncheck("#observe")
+        source.write_text(json.dumps(turns[::-1]), encoding="utf-8")
+        page.click("#start")
+        expect(page.locator("#warning")).to_contain_text("최근 대화가 바뀌었어요")
+        self.assertFalse(self.session.start_requested.is_set())
+        expect(page.locator("#recentTurns input:checked")).to_have_count(0)
+        page.locator("#recentTurns input").last.press("Space")
+        page.click("#start")
+        self.assertTrue(self.session.start_requested.wait(5))
+        self.assertEqual(self.session.recent_selection.omitted, (2,))
+        self.assertEqual(json.loads(source.read_bytes()), turns[::-1])
+
+    def test_local_gguf_picker_registers_all_parts_and_restores_the_default(self):
+        page = self.page
+        page.click("#inspect")
+        requests = []
+        tags = []
+        resume = threading.Event()
+
+        def respond(server, method, path, body=None, **kwargs):
+            if path == "/api/tags":
+                return {"models": tags}
+            if path == "/api/create":
+                if not resume.wait(10):
+                    raise TimeoutError("등록 창을 닫기 전에 대기 시간이 지났습니다.")
+                requests.append(body)
+                tags.append({"name": body["model"], "details": {"format": "gguf"}})
+                return {"status": "success"}
+            if path == "/api/show":
+                return {"capabilities": ["completion"]}
+            return True
+
+        parts = [dict(name=f"qwen-0000{i}-of-00002.gguf", mimeType="application/octet-stream",
+                      buffer=b"GGUF" + bytes([i]) * 48) for i in (2, 1)]
+        with patch("web.gguf.request", side_effect=respond):
+            page.click("#gguf")
+            page.set_input_files("#modelFiles", parts[:1])
+            page.click("#useModel")
+            expect(page.locator("#modelError")).to_contain_text("분할 파일")
+            expect(page.locator("#modelDialog")).to_be_visible()
+            self.assertFalse(requests)
+            page.set_input_files("#modelFiles", parts)
+            expect(page.locator("#modelAlias")).to_have_value("qwen")
+            try:
+                page.click("#useModel")
+                expect(page.locator("#modelProgress")).to_contain_text("모델 등록 중")
+                page.click("#closeModel")
+                expect(page.locator("#gguf")).to_be_disabled()
+                page.click("#quit")
+                expect(page.locator("#detail")).to_contain_text("GGUF 등록이 중단")
+                page.click("#back")
+            finally:
+                resume.set()
+            expect(page.locator("#modelInstallNote")).to_contain_text("baby-qwen:latest")
+            self.assertEqual(set(requests[0]["files"]), {part["name"] for part in parts})
+            page.reload()
+            if not page.locator("#gguf").is_visible():
+                page.click("#inspect")
+            page.click("#gguf")
+            expect(page.locator("#modelPick")).to_have_value("baby-qwen:latest")
+            page.select_option("#modelPick", "+")
+            page.set_input_files("#modelFiles", parts)
+            page.click("#useModel")
+            expect(page.locator("#modelError")).to_contain_text("이미 있어요")
+            self.assertEqual(page.locator("#modelFiles").evaluate("e => e.files.length"), 2)
+            self.assertEqual(len(requests), 1)
+            page.select_option("#modelPick", "")
+            page.click("#useModel")
+            expect(page.locator("#modelInstallNote")).to_contain_text("기본 모델 설정")
+            self.assertEqual(self.session.requested_model(), "")
+
     def test_cleanup_invalidates_the_other_tabs_preview_even_on_partial_failure(self):
         preview = {"rows": [{"label": "hot", "id": "a", "document": "기록 漢"}], "revision": "first"}
         self.enterContext(patch("app.cleanup_preview", return_value=preview))
@@ -114,12 +203,27 @@ class StorageScreenTests(LocalWindow):
         page.click('[data-view="status"]')
         page.click("#trend")
         slider = page.get_by_role("slider", name="상태 기록 선택")
+        expect(page.locator("canvas")).to_have_accessible_name("세로축은 −1에서 +1까지의 정서 값, 가로축은 기록 순서입니다. 실선은 유쾌도, 점선은 기분입니다.")
+        expect(page.locator("#readerBody")).to_contain_text("기록 2 / 2")
         expect(page.locator("#readerBody")).to_contain_text("유쾌도 -0.5")
         slider.press("Home")
+        expect(page.locator("#readerBody")).to_contain_text("기록 1 / 2")
         expect(page.locator("#readerBody")).to_contain_text("유쾌도 0.25")
         page.press("#reader", "Escape")
         page.click('[data-view="memory"]')
         expect(page.locator("#reset")).to_be_disabled()
+
+    def test_notes_keep_discarded_pages_visible_to_the_researcher(self):
+        from notes import change_note, load_notes
+
+        change_note("write_note", {"text": "111의 제곱", "group": "놀이"})
+        change_note("discard_note", {"id": next(iter(load_notes()))})
+        page = self.page
+        page.click("#inspect")
+        page.click('[data-view="memory"]')
+        page.select_option("#category", "notes")
+        expect(page.locator("#rows")).to_contain_text("휴지통 · 놀이")
+        expect(page.locator("#rows")).to_contain_text("111의 제곱")
 
     def test_repeating_a_comparison_keeps_the_first_run_log(self):
         page = self.page
@@ -186,6 +290,10 @@ class BrowserAppTests(LocalWindow):
                 page.click("#prepareModel")
                 page.click("#confirm")
                 expect(page.locator("#modelInstallNote")).to_contain_text(status)
+            expect(page.locator("#modelInstallNote")).to_contain_text("다음 작업 전에 적용")
+            expect(page.locator("#prepareModel")).to_be_disabled()
+            self.assertEqual(self.session.requested_model(), "")
+            self.session.report("model_done", "")
             page.click("#prepareModel")
             expect(page.locator("#detail")).to_contain_text("모두 설치")
             self.assertEqual(download.call_count, 2)
@@ -240,6 +348,93 @@ class BrowserAppTests(LocalWindow):
         page.get_by_role("button", name="검색에 쓴 내용 보기").click()
         expect(page.locator("#readerBody")).to_have_text("이번 말과 <이전 대화>")
 
+    def test_retrieval_sources_and_draft_weights_are_distinct(self):
+        page = self.page
+        self.session.report("controls", controls(None, None, None, None, None)[1])
+        self.session.report("state", dict(body_state=dict(asleep=False, sleep_source=""), eyes_enabled=False))
+        self.session.report("user", "어떤 단위였지?")
+        self.session.report("inference", dict(
+            index=1, status="ok", assessment=dict(sources=[{}]),
+            social_need_in_prompt=False, prior_same_thoughts=3, repetition_in_prompt=False,
+            prompt_tokens=1234, cached_tokens=920, prompt_ns=23500000, generation_ns=140000000,
+            memories=[dict(storage="cold", text="cold", embedding_mode="split", embedding_chunks=3),
+                      dict(storage="hot", text="hot"), dict(storage="diary", text="diary")],
+            context_sources=["recent", "facts"], initial_context=dict(recent="앞 대화", facts="단위"),
+        ))
+        self.session.report("baby", "확인했어.")
+        page.click("#thread button")
+        for label in ("사건 기억(단기) 1건", "장기 보관 기억 1건", "정서 기억 1건", "일기 본문 1건", "최근 대화", "사실 수첩"):
+            expect(page.locator(".memoryTags")).to_contain_text(label)
+        page.click(".inference summary")
+        expect(page.locator(".inference")).to_contain_text("같은 문장 3회 연속 · 횟수 가림")
+        expect(page.locator(".inference")).to_contain_text("교류 필요도 입력")
+        expect(page.locator(".inference")).to_contain_text("입력 재사용 920")
+        expect(page.locator(".inference")).to_contain_text("입력 처리 23.5ms · 생성 140ms")
+        page.get_by_role("button", name="사건 기억·일기·메모 3건 보기").click()
+        expect(page.locator("#readerBody article").first).to_contain_text("장기 보관 기억")
+        expect(page.locator("#readerBody article").first).to_contain_text("전체 분할 · 입력 3개")
+        expect(page.locator("#readerBody article").nth(1)).to_contain_text("기록 없음")
+        expect(page.locator("#readerBody article").last).not_to_contain_text("검색 벡터")
+        page.press("#reader", "Escape")
+        page.click('[data-view="experiment"]')
+        page.locator("#fields").get_by_text("정서 판단", exact=True).click()
+        expect(page.locator("#blendExample")).to_contain_text("사건 없이 50%")
+        page.fill("#set-CURRENT_VIEW_WEIGHT", "0.2")
+        expect(page.locator("#blendExample")).to_contain_text("사건과 함께 80%")
+        page.get_by_text("정서 학습", exact=True).click()
+        expect(page.locator("#gainFormula")).to_have_text("반응(−1) × 65% + 예측(+1) × 35%")
+        expect(page.locator("#gainExample")).to_contain_text("-0.3")
+        page.fill("#set-SURPRISE_ENCODING_GAIN", "1")
+        expect(page.locator("#gainExample")).to_contain_text("유쾌도 1")
+        page.fill("#set-LEARNING_THRESHOLD", "0.7")
+        expect(page.locator("#gainFormula")).to_be_empty()
+        expect(page.locator("#gainExample")).to_contain_text("갱신하지 않아요")
+        page.click("#revert")
+        expect(page.locator("#gainExample")).to_contain_text("-0.3")
+        self.assertIsNone(self.session.requested_settings())
+
+    def test_graph_keeps_record_numbers_and_links_only_the_active_turn(self):
+        page = self.page
+        state = dict(body_state=dict(asleep=False, sleep_source=""), eyes_enabled=False, mood=0.2, valence=0.4)
+        for _ in range(400):
+            self.session.report("state", state)
+        self.session.action(dict(action="send", id="question", text="어떤 단위야?"))
+        self.session.report("user", self.session.get_and_clear())
+        self.session.report("inference", dict(index=1, status="ok", memories=[]))
+        self.session.report("state", state)
+        self.session.report("activity", "rest")
+        self.session.report("state", state)
+        page.click("#inspect")
+        page.click("#trend")
+        slider = page.get_by_role("slider", name="상태 기록 선택")
+        link = page.locator("#readerBody").get_by_role("button", name="활동 보기")
+        expect(page.locator("#readerBody")).to_contain_text("기록 402 / 402")
+        expect(link).to_be_hidden()
+        slider.press("Home")
+        expect(page.locator("#readerBody")).to_contain_text("기록 3 / 402")
+        slider.press("End")
+        slider.press("ArrowLeft")
+        expect(page.locator("#readerBody")).to_contain_text("기록 401 / 402 · 작업 1")
+        link.click()
+        expect(page.locator("#trace .turn")).to_contain_text("작업 1 · 어떤 단위야?")
+        expect(page.locator(".inference > summary")).to_be_focused()
+
+    def test_rounding_does_not_hide_the_two_emotion_cutoffs(self):
+        zero = dict(JOY=0, SAD=0, ANG=0)
+        delta = dict(zero, JOY=0.449997)
+        self.session.report("user", "확인")
+        self.session.report("inference", dict(index=1, status="ok", memories=[], assessment=dict(
+            expected=delta, estimate=zero, gaps=delta, valence=0, arousal=0.5, sources=[],
+            raw_error=0.149999, smoothing_cutoff=0.15, error=0.0749995, threshold=0.075, stored=None,
+            after=dict(label="NEUTRAL", valence=0, arousal=0.5, mood=0),
+        )))
+        self.session.report("baby", "확인했어요.")
+        self.page.click("#thread button")
+        self.page.click(".inference > summary")
+        verdict = self.page.locator(".inference .verdict")
+        expect(verdict).to_contain_text("÷ 3 ≈ 0.149999")
+        expect(verdict).to_contain_text("예측 오차(RPE) 0.0749995")
+
     def test_current_error_uses_the_earlier_forecast(self):
         # 화면에 두 예측이 같이 있어도 이번 오차와 다음 대화의 값을 구분할 수 있어야 한다.
         self.session.report("user", "다시 생각해 볼래?")
@@ -261,7 +456,7 @@ class BrowserAppTests(LocalWindow):
         expect(page.get_by_role("row", name="듣기 전 예측 0.37 0.63 0")).to_be_visible()
         expect(page.get_by_role("row", name="들은 뒤 반응 0.1647 0 0")).to_be_visible()
         expect(page.get_by_text("(0.2053 + 0.63 + 0) ÷ 3 ≈ 0.2784")).to_be_visible()
-        expect(page.get_by_text("이번 상황을 두 번 읽어 정서 기억을 찾았어요.", exact=False)).to_contain_text("20%")
+        expect(page.get_by_text("사건 없이 20% + 사건과 함께 80%")).to_be_visible()
         page.get_by_text("정서 기억 0건과 계산 과정").click()
         expect(page.get_by_text("기분 0.2 → 0.39", exact=False)).to_be_visible()
         expect(page.locator(".inference")).to_contain_text("qwen2.5:14b")
@@ -290,9 +485,7 @@ class BrowserAppTests(LocalWindow):
         expect(self.page.locator("#modelInfo")).to_have_text("추론 모델 · Qwen 14B")
 
     def test_live_settings_wait_for_confirmation_and_keep_the_conversation_clear(self):
-        self.session.report("controls", dict(SLEEP_SPEED=dict(
-            group="수면", label="수면 배속", min=1, max=20, default=1, hint="잠든 동안 적용합니다.",
-        )))
+        self.session.report("controls", controls(None, None, None, None, None)[1])
         body = dict(asleep=False, sleep_source="")
         self.session.report("state", dict(body_state=body, eyes_enabled=False))
         page = self.page
@@ -301,15 +494,52 @@ class BrowserAppTests(LocalWindow):
         expect(page.locator("#fields details[open]")).to_have_count(0)
         page.locator("#fields summary").filter(has_text="수면").click()
         page.get_by_text("20배", exact=True).click()
+        limits = page.locator("#fields summary").filter(has_text="한 작업의 추론 한도")
+        limits.click()
+        page.locator("#set-MAX_REASONING_CALLS").fill("4")
+        page.locator("#set-MAX_TURN_SECONDS").fill("40")
+        page.locator("#set-MAX_CALL_TOKENS").fill("512")
+        limits.click()
+        page.locator("#fields summary").filter(has_text="모델 입력과 대기").click()
+        expect(page.locator("#set-NUM_CTX")).to_have_value("0")
+        page.locator("#set-NUM_CTX").fill("1024")
+        page.click("#apply")
+        expect(page.locator("#set-NUM_CTX")).to_be_focused()
+        self.assertIsNone(self.session.requested_settings())
+        page.locator("#set-NUM_CTX").fill("8192")
+        page.locator("#set-REQ_TIMEOUT").fill("90")
+        page.locator("#set-COMPRESS_TIMEOUT").fill("60")
+        thinking = page.locator("#fields summary").filter(has_text="사고와 피로")
+        thinking.click()
+        page.locator("#set-REPETITION_IN_PROMPT").fill("0")
+        thinking.click()
+        social = page.locator("#fields summary").filter(has_text="교류 필요도")
+        social.click()
+        field = page.locator("#set-SOCIAL_NEED_IN_PROMPT")
+        field.fill("0.5")
+        page.click("#apply")
+        expect(field).to_be_focused()
+        self.assertIsNone(self.session.requested_settings())
+        field.fill("0")
+        social.click()
         page.click("#apply")
         expect(page.locator("#settingsNote")).to_contain_text("작업이 끝나면")
         values = self.session.requested_settings()
-        self.assertEqual(values, {"SLEEP_SPEED": 20})
+        self.assertEqual(values, {
+            "SLEEP_SPEED": 20, "NUM_CTX": 8192, "REQ_TIMEOUT": 90, "COMPRESS_TIMEOUT": 60,
+            "MAX_REASONING_CALLS": 4, "MAX_TURN_SECONDS": 40, "MAX_CALL_TOKENS": 512,
+            "SOCIAL_NEED_IN_PROMPT": 0, "REPETITION_IN_PROMPT": 0,
+        })
         self.assertFalse(self.session.has_pending_input())
         self.session.report("state", dict(body_state=body, eyes_enabled=False, settings=values))
         self.session.report("settings_done", "")
         expect(page.locator("#now-SLEEP_SPEED")).to_contain_text("적용 20")
-        expect(page.locator("#fields summary")).to_contain_text("기본값과 다른 항목 1개")
+        expect(page.locator("#fields summary").filter(has_text="수면")).to_contain_text("기본값과 다른 항목 1개")
+        expect(page.locator("#fields summary").filter(has_text="모델 입력과 대기")).to_contain_text("기본값과 다른 항목 3개")
+        expect(page.locator("#now-NUM_CTX")).to_contain_text("적용 8192")
+        expect(limits).to_contain_text("기본값과 다른 항목 3개")
+        expect(social).to_contain_text("기본값과 다른 항목 1개")
+        expect(thinking).to_contain_text("기본값과 다른 항목 1개")
         page.click("#defaults")
         page.click("#apply")
         expect(page.locator("#settingsNote")).to_contain_text("작업이 끝나면")
@@ -348,8 +578,8 @@ class BrowserAppTests(LocalWindow):
         self.session.report("activity", "thought")
         self.session.report("seed", dict(origin="dream", source_ids=["hot:42"], excerpt="우산", cue=""))
         self.session.report("inference", dict(index=1, status="ok", memories=[]))
-        self.session.report("finish", dict(origin="dream", reason="answered", calls=1, seconds=1,
-                                           dream_response="우산이 날아가요"))
+        self.session.report("finish", dict(origin="dream", reason="answered", calls=12, seconds=1,
+                                           dream_response="우산이 날아가요", finish_only_reason="budget"))
         self.session.action(dict(action="send", id="follow", text="계산을 이어 가자"))
         self.session.get_and_clear()
         self.session.report("previous_tool", dict(name="calculate_math", status="success", result="84"))
@@ -358,6 +588,8 @@ class BrowserAppTests(LocalWindow):
         expect(self.page.locator("#thread")).not_to_contain_text("우산이 날아가요")
         self.page.get_by_text("꿈속에서 한 말", exact=True).click()
         expect(self.page.get_by_text("우산이 날아가요", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("호출 횟수나 토큰 한도 때문에 이번 추론에서 마치도록 요청했어요.",
+                                     exact=True)).to_be_visible()
         self.page.get_by_text("꿈의 단서", exact=True).click()
         expect(self.page.get_by_text("hot:42", exact=True)).to_be_visible()
         self.page.get_by_text("이전 작업에서 넘겨받은 결과", exact=False).first.click()
@@ -511,15 +743,16 @@ class BrowserAppTests(LocalWindow):
         ))
         self.session.report("tool", dict(name="write_fact", status="success", args={}, result="가람은 원"))
         self.session.report("inference", dict(index=2, status="ok", memories=[], finish_only_reason="rest",
-                                              prediction_target="user", prediction_issue="omitted"))
+                                              context_sources=["facts"], prediction_target="user", prediction_issue="omitted"))
         self.session.report("quiet", "이번에는 답하지 않았어요.")
         self.page.click("#thread button")
         self.page.get_by_text("추론 1", exact=True).click()
         self.page.get_by_text("추론 2", exact=True).click()
+        expect(self.page.locator('.inference[data-index="2"] .memoryTags')).to_contain_text("사실 수첩")
         expect(self.page.get_by_text("0.37", exact=True)).to_be_visible()
         expect(self.page.get_by_text("모델이 예측 항목을 생략했어요.", exact=True)).to_be_visible()
         expect(self.page.get_by_text("더 생각할 여력이 부족", exact=False)).to_be_visible()
-        expect(self.page.get_by_text("이번 추론에 포함된 사건 기억과 일기 0건", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("이번 추론에 포함된 사건 기억·일기·메모 0건", exact=True)).to_be_visible()
         self.page.get_by_text("함께 보낸 대화와 수첩", exact=True).click()
         expect(self.page.get_by_text("가람은 천 원", exact=True)).to_be_visible()
         expect(self.page.get_by_text("지난 교정", exact=True)).to_be_visible()
@@ -542,7 +775,7 @@ class BrowserAppTests(LocalWindow):
         expect(page.locator("#events summary")).to_contain_text("단위를 다시 확인하자")
         page.click("#events summary")
         expect(page.locator("#events")).to_contain_text("기쁨 0 · 슬픔 0 · 분노 0")
-        button = page.get_by_role("button", name="사건 기억과 일기 1건 보기")
+        button = page.get_by_role("button", name="사건 기억·일기·메모 1건 보기")
         button.click()
         expect(page.locator("#readerBody")).to_contain_text("<b>마지막 단서</b>")
         page.locator("#readerBody").evaluate("e => e.scrollTop = e.scrollHeight")

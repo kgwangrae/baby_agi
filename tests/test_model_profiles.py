@@ -47,6 +47,10 @@ class ModelProfileTests(unittest.TestCase):
             self.assertIn("설치 필요", label)
         with patch("urllib.request.urlopen", side_effect=TimeoutError):
             self.assertEqual(profiles.select(p, False, "http://localhost")[0], profiles.MODELS[7])
+            for eyes, expected in [(False, 32), (True, 7)]:
+                name, label, _ = profiles.select(p, eyes, "http://localhost", current=profiles.MODELS[32])
+                self.assertEqual(name, profiles.MODELS[expected])
+                self.assertIn("설치 확인 실패", label)
 
     def test_pinned_and_remote_do_not_manage_server_models(self):
         with patch("urllib.request.urlopen") as request, patch.object(
@@ -63,6 +67,25 @@ class ModelProfileTests(unittest.TestCase):
                 engine._model_used = True
                 engine.release_model()
             detect.assert_called_once()
+            request.assert_not_called()
+
+    def test_runtime_snapshot_keeps_reported_context_and_lookup_failures_distinct(self):
+        entry = {"name": "custom:latest", "context_length": 8192, "digest": "abc", "size_vram": 123}
+        for payload, status in (({"models": [entry]}, "loaded"), ({"models": []}, "not_loaded"), ({}, "error")):
+            with self.subTest(status=status), patch(
+                "urllib.request.urlopen", return_value=io.StringIO(json.dumps(payload))
+            ) as request:
+                value = profiles.runtime_snapshot(profiles.CHAT_URL, "custom")
+                self.assertEqual(value["status"], status)
+                request.assert_called_once_with("http://localhost:11434/api/ps", timeout=1)
+                if status == "loaded":
+                    self.assertEqual(value["context_length"], 8192)
+                    self.assertEqual(value["digest"], "abc")
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("fixture")):
+            self.assertEqual(profiles.runtime_snapshot(profiles.CHAT_URL, "custom")["status"], "error")
+        with patch("urllib.request.urlopen") as request:
+            value = profiles.runtime_snapshot("https://example.org/api/chat", "custom")
+            self.assertEqual(value["status"], "external_server")
             request.assert_not_called()
 
     def test_switch_affects_both_chat_and_summary_and_releases_used_model(self):
@@ -102,6 +125,41 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual([v["model"] for _, v in sent], [profiles.MODELS[i] for i in (14, 14, 7)])
         self.assertTrue(sent[1][0].endswith("/api/generate"))
         self.assertEqual(sent[1][1]["keep_alive"], 0)
+
+    def test_local_choice_survives_screen_switch_and_can_return_to_original_policy(self):
+        tag = "baby-test:latest"
+        with patch.object(profiles, "detect", return_value=profiles.Profile("Mac", 7, 14)), \
+                patch.object(profiles, "installed_models", return_value={profiles.MODELS[7].lower()}), \
+                patch.object(profiles, "release") as release:
+            for fixed in ("pinned", None):
+                engine = ReasoningEngine(fixed)
+                engine.select_model(False, choice=tag)
+                engine.select_model(True)
+                self.assertEqual(engine.model_name, tag)
+                self.assertFalse(engine.automatic_model)
+                engine._model_used = True
+                engine.select_model(True, choice="")
+                self.assertEqual(engine.model_name, fixed or profiles.MODELS[7])
+                release.assert_called_with("http://localhost:11434", tag)
+
+    def test_exit_releases_used_gguf_but_keeps_small_and_pinned_models(self):
+        with patch.object(profiles, "detect", return_value=profiles.Profile("Mac", 7, 14)), \
+                patch.object(profiles, "release") as release:
+            engine = ReasoningEngine("pinned")
+            engine.select_model(False, choice="baby-large:latest")
+            engine.release_model(exiting=True)
+            release.assert_not_called()
+            engine._model_used = True
+            engine.release_model(exiting=True)
+            engine.release_model(exiting=True)
+            release.assert_called_once_with("http://localhost:11434", "baby-large:latest")
+            release.reset_mock()
+            engine.select_model(False, choice="pinned:latest")
+            engine._model_used = True
+            engine.select_model(False, choice=profiles.MODELS[7].lower())
+            engine._model_used = True
+            engine.release_model(exiting=True)
+            release.assert_not_called()
 
     def test_prepare_skips_installed_tags_and_recognizes_untagged_pins(self):
         os.environ["AGI_OLLAMA_MODEL"] = "custom"

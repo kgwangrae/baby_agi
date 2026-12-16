@@ -15,20 +15,21 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from experiment import checked, controls
+from notes import load_notes
 from tools import runtime_fields
 from web.records import read_object
 
 FILES = {
     "episodes": "memory_db", "emotion": "emotion_db", "facts": "facts.json",
-    "context": "recent_context.json", "diary": "diary", "logs": "activity_logs",
+    "context": "recent_context.json", "diary": "diary", "notes": "notes.json", "logs": "activity_logs",
     "runtime": "runtime_state.json",
 }
 LABELS = {
     "episodes": "사건·장기 기억", "emotion": "정서 기억", "facts": "사실 수첩",
-    "context": "최근 대화", "diary": "일기", "logs": "활동 기록",
+    "context": "최근 대화", "diary": "일기", "notes": "자유 메모", "logs": "활동 기록",
     "runtime": "몸 상태·직전 판단", "settings": "실험 설정",
 }
-MEMORY = ("episodes", "emotion", "facts", "context", "diary")
+MEMORY = ("episodes", "emotion", "facts", "context", "diary", "notes")
 EXPERIMENT = tuple(key for key in LABELS if key != "logs")
 SETTING_KEYS = ("settings", "setting_log")
 STATE = FILES["runtime"]
@@ -162,6 +163,8 @@ def unpack(source, target, names):
             path = target / name
             if name in ("memory_db", "emotion_db"):
                 _check_database(path, name)
+            elif name == FILES["notes"]:
+                load_notes(path)
             elif name.endswith(".json"):
                 value = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(value, list if name == "recent_context.json" else dict):
@@ -264,7 +267,7 @@ def change(scope, source=None):
         if (new / STATE).exists():
             state = read_object(new / STATE)
             if "settings" in selected:
-                _, specs = controls(None, None, None, None)
+                _, specs = controls(None, None, None, None, None)
                 checked(state.get("settings", {}), specs)
             runtime_fields(state, new / STATE)
         originals = {name: Path(name).exists() for name in sorted(names)}

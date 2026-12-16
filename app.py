@@ -12,7 +12,7 @@ import threading
 import webbrowser
 
 from interaction import single_runtime
-from web import archive
+from web import archive, gguf
 from web.records import COLLECTIONS, PAGE_SIZE, cleanup_preview, export_records, read_page, remove_reviewed
 from web.session import Session
 
@@ -21,6 +21,7 @@ FILES = {
     "/": ("web/index.html", "text/html; charset=utf-8"),
     "/app.css": ("web/app.css", "text/css; charset=utf-8"),
     "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
+    "/models.js": ("web/models.js", "text/javascript; charset=utf-8"),
     "/activity.js": ("web/activity.js", "text/javascript; charset=utf-8"),
     "/experiment.js": ("web/experiment.js", "text/javascript; charset=utf-8"),
     "/storage.js": ("web/storage.js", "text/javascript; charset=utf-8"),
@@ -131,6 +132,12 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if self.path == "/restore":
                 return self.restore(size)
+            if self.path == "/gguf-import":
+                if size <= 0 or self.headers.get("Transfer-Encoding"):
+                    raise ValueError("GGUF 파일 크기를 확인할 수 없어요.")
+                self.connection.settimeout(120)
+                session.use_gguf(stream=self.rfile, length=size)
+                return self.send(200, {})
             if not 0 < size <= 65536:
                 raise ValueError("한 번에 보낼 내용이 너무 길어요. 나눠 보내 주세요.")
             data = json.loads(self.rfile.read(size))
@@ -141,7 +148,7 @@ class Handler(BaseHTTPRequestHandler):
                     int(data.get("since", 0)), int(data.get("version", -1)), data.get("request_id")
                 )
             elif self.path == "/trend":
-                out = {"points": session.trend_snapshot()}
+                out = session.trend_snapshot()
             elif self.path == "/storage-options":
                 out = {"labels": archive.LABELS, "memory": archive.MEMORY}
             elif self.path == "/reset":
@@ -166,6 +173,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif self.path == "/model-plan":
                 out = {"names": session.plan_models()}
+            elif self.path == "/gguf-models":
+                tags = gguf.models(gguf.local_url())
+                out = {"names": sorted(name for name, local in tags.items() if local)}
+            elif self.path == "/gguf-select" and isinstance(data.get("name"), str):
+                session.use_gguf(data["name"])
+                out = {}
             elif self.path == "/action":
                 # 정리 도중 다른 탭에서 모델을 시작하거나 앱을 종료하지 않도록 순서를 지킨다.
                 if data.get("action") in ("start", "quit"):
@@ -177,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     session.action(data)
                 out = {}
-            elif self.path == "/records" and data.get("key") in (*COLLECTIONS, "facts"):
+            elif self.path == "/records" and data.get("key") in (*COLLECTIONS, "facts", "notes"):
                 with self.server.records_lock:
                     out = self.record_call(read_page, data["key"], max(0, int(data.get("page", 0))))
                     out["size"] = PAGE_SIZE

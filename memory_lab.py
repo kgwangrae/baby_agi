@@ -9,7 +9,7 @@ import shutil
 import stat
 from pathlib import Path
 
-from embedding_input import embedding_mode, memory_view
+from embedding_input import embedding_mode, encode_search_inputs, search_input
 from interaction import single_runtime
 from model_loading import load_embedding_model
 from web.archive import EXPERIMENT, FILES, check_local, copy_directory, inspect_databases, recover
@@ -70,6 +70,7 @@ def reindex(encoder, *, apply: bool = False) -> None:
     for name, collection in collections():
         scan_ids = collection.get(include=[])["ids"]
         total, overflow, changed = len(scan_ids), 0, 0
+        split = chunks = 0
         for offset in range(0, total, BATCH_SIZE):
             batch_ids = scan_ids[offset:offset + BATCH_SIZE]
             rows = collection.get(ids=batch_ids, include=["documents", "metadatas"])
@@ -77,21 +78,24 @@ def reindex(encoder, *, apply: bool = False) -> None:
                 raise RuntimeError("조회 중 기억 목록이 달라졌습니다. 실험을 중단합니다.")
             documents = rows["documents"]
             ids = rows["ids"]
-            views = [memory_view(encoder, doc) for doc in documents]
+            prepared = [search_input(encoder, doc) for doc in documents]
             overflow += sum(len(tokenizer.encode(doc, add_special_tokens=True)) > limit for doc in documents)
-            changed += sum(doc != view for doc, view in zip(documents, views, strict=True))
+            changed += sum(doc != item.view for doc, item in zip(documents, prepared, strict=True))
+            split += sum(len(item.parts) > 1 for item in prepared)
+            chunks += sum(len(item.parts) for item in prepared)
             if apply and ids:
-                if any(not view.strip() for view in views):
+                if any(not item.view.strip() for item in prepared):
                     raise ValueError("검색 표현이 비어 있는 기억이 있습니다. 해당 묶음은 변경하지 않습니다.")
                 metadata = [
-                    dict(meta or {}, embedding_view=view, embedding_mode=embedding_mode())
-                    for meta, view in zip(rows["metadatas"], views, strict=True)
+                    dict(meta or {}, **item.metadata())
+                    for meta, item in zip(rows["metadatas"], prepared, strict=True)
                 ]
-                collection.update(ids=ids, embeddings=encoder.encode(views).tolist(), metadatas=metadata)
+                collection.update(ids=ids, embeddings=encode_search_inputs(encoder, prepared), metadatas=metadata)
                 verified = collection.get(ids=ids, include=["documents"])
                 if dict(zip(verified["ids"], verified["documents"], strict=True)) != dict(zip(ids, documents, strict=True)):
                     raise RuntimeError("복제본의 기억 원문이 달라졌습니다. 실험을 중단합니다.")
-        print(f"{name}: {total}건 / 원문 입력 한도 초과 {overflow}건 / 표현 변경 {changed}건")
+        print(f"{name}: {total}건 / 원문 입력 한도 초과 {overflow}건 / 검색 문구 변경 {changed}건 "
+              f"/ 분할 {split}건 / 전체 임베딩 입력 {chunks}개")
     print(f"임베딩 입력 한도 {limit}토큰 · 표현 방식 {embedding_mode()}")
 
 
@@ -137,11 +141,11 @@ def consolidate(encoder, ids: list[str]) -> None:
         raise RuntimeError("입력 한도 또는 요약 실패로 정리하지 못했습니다. 복제본의 원문도 유지했습니다.")
     if new_id in ids or manager.cold_storage.get(ids=[new_id], include=[])["ids"]:
         raise ValueError("이미 같은 묶음의 요약이 있습니다.")
-    view = memory_view(encoder, summary)
-    if not view.strip():
+    prepared = search_input(encoder, summary)
+    if not prepared.view.strip():
         raise ValueError("요약의 검색 표현이 비어 있습니다. 복제본 원문을 유지합니다.")
-    manager.cold_storage.upsert(ids=[new_id], documents=[summary], embeddings=[encoder.encode(view).tolist()],
-                                metadatas=[dict(meta, embedding_view=view, embedding_mode=embedding_mode())])
+    manager.cold_storage.upsert(ids=[new_id], documents=[summary], embeddings=encode_search_inputs(encoder, [prepared]),
+                                metadatas=[dict(meta, **prepared.metadata())])
     saved = manager.cold_storage.get(ids=[new_id], include=["documents"])
     if saved["ids"] != [new_id] or saved["documents"] != [summary]:
         raise RuntimeError("새 요약 저장을 확인하지 못했습니다. 복제본의 원문을 유지했습니다.")

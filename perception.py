@@ -24,6 +24,9 @@ class VisualObserver:
     DEFAULT_SCALE_FACTOR = 0.8
     TEMP_IMAGE_PATH = Path("ai_eye_current_view.jpg")
     SCREEN_UNAVAILABLE_SUMMARY = "[I cannot see the screen right now. The display may be locked or unavailable.]"
+    NO_TEXT_SUMMARY = "[I can see the screen image, but I cannot summarize it right now.]"
+    UNSAFE_SUMMARY = "[I can see the screen image, but I cannot summarize it safely right now.]"
+    UNAVAILABLE_SUMMARIES = (SCREEN_UNAVAILABLE_SUMMARY, NO_TEXT_SUMMARY, UNSAFE_SUMMARY)
 
     def __init__(self, model_path: str | None = None, *, enabled: bool = True) -> None:
         self.model_path = model_path or VLM_MODEL_PATH
@@ -147,7 +150,7 @@ class VisualObserver:
 
         summary = remove_forbidden_han(output.text).strip()
         self.last_summary = summary
-        return summary or "[I can see the screen image, but I cannot summarize it safely right now.]"
+        return summary or self.UNSAFE_SUMMARY
 
     def run_standalone_loop(self, interval_sec: int = 30) -> None:
         try:
@@ -241,10 +244,10 @@ class VisualObserver:
     def _ocr_fallback_summary(self, img_paths: list[str]) -> str:
         screen_texts = [text for text in self._get_screen_text(img_paths) if text]
         if not screen_texts:
-            return "[I can see the screen image, but I cannot summarize it right now.]"
+            return self.NO_TEXT_SUMMARY
         joined_text = remove_forbidden_han(" ".join(screen_texts)).strip()
         if not joined_text:
-            return "[I can see the screen image, but I cannot summarize it safely right now.]"
+            return self.UNSAFE_SUMMARY
         return f"[OCR fallback] Visible text: {joined_text[:500]}"
 
     def _build_visual_prompt(self) -> str:

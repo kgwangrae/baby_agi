@@ -130,10 +130,12 @@ class ActivityLog:
                 value = dict(value)
                 memories = value.pop("memories", [])
                 value.pop("initial_context", None)
-                value["memory_ids"] = [
-                    item.get("memory_id") for item in memories
+                sources = [
+                    item for item in memories
                     if isinstance(item, dict) and item.get("memory_id")
                 ] if isinstance(memories, list) else []
+                value["memory_ids"] = [item["memory_id"] for item in sources]
+                value["memory_storage"] = [item.get("storage") for item in sources]
             elif kind == "cold_review_done":
                 value = {k: v for k, v in value.items() if k not in {
                     "original_text", "original_excerpt", "evidence_excerpt", "evidence_summary",

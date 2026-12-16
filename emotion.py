@@ -38,8 +38,8 @@ class EmotionQuery:
         if not self.current:
             return self.text
         return (
-            f"검색한 기억을 뺀 입력 벡터 {self.current_weight:.0%}\n{self.current}\n\n"
-            f"검색한 기억을 포함한 입력 벡터 {1 - self.current_weight:.0%}\n{self.text}"
+            f"검색한 기억을 뺀 입력 벡터 {100 * self.current_weight:.4g}%\n{self.current}\n\n"
+            f"검색한 기억을 포함한 입력 벡터 {100 * (1 - self.current_weight):.4g}%\n{self.text}"
         )
 
 
@@ -159,7 +159,7 @@ class EmotionEngine:
 
         if assessment is not None:
             # 갱신 전 각성으로 계산한 값과 실제 DB 쓰기 결과만 관찰자에게 보낸다.
-            if query.current:
+            if user_message.strip() and retrieved_memory_context.strip() and query.mode != "without_retrieved":
                 assessment["current_weight"] = query.current_weight
             if query.mode == "without_retrieved":
                 assessment["excluded_retrieved"] = True

@@ -10,8 +10,9 @@ from urllib.parse import urlsplit
 
 import model_profiles
 from experiment import checked, saved_conditions
-from interaction import InputQueue
+from interaction import InputQueue, RecentSelection, load_recent_context
 from tools import parse_emotion_prediction
+from web import gguf
 from web.records import read_object
 
 
@@ -24,9 +25,13 @@ class Session(InputQueue):
         self.phase = "ready"
         self.activity = ""
         self.state_version = -1
+        self.recent_selection: RecentSelection | None = None
         self.reload_saved_state()
         self.trend = deque(maxlen=400)
-        host = urlsplit(os.getenv("AGI_OLLAMA_CHAT_URL", "")).hostname
+        self.trend_count = 0
+        chat_url = os.getenv("AGI_OLLAMA_CHAT_URL", model_profiles.CHAT_URL)
+        host = urlsplit(chat_url).hostname
+        self.local_models = bool(model_profiles.local_server(chat_url))
         self.remote = host if host not in ("localhost", "127.0.0.1", "::1") else None
         self.events = deque(maxlen=400)
         self.serial = 0
@@ -34,6 +39,8 @@ class Session(InputQueue):
         self.model_plan: tuple[str, list[str]] | None = None
         self.installing = False
         self.install_note = ""
+        self.model_choice = ""
+        self.model_pending = False
         self.settings_request = None
         self.settings_error = ""
         self.turn = 0
@@ -45,18 +52,20 @@ class Session(InputQueue):
         with self._condition:
             self.problem = ""
             self.state = {}
+            self.recent = []
             try:
                 self.state = read_object("runtime_state.json")
                 if "previous_expected_emotions" in self.state:
                     self.state["previous_expected_emotions"] = parse_emotion_prediction(self.state["previous_expected_emotions"])
-            except (OSError, ValueError) as error:
+                self.recent = load_recent_context()
+            except (OSError, ValueError, RuntimeError) as error:
                 self.problem = str(error)
             self.observe = self.state.get("eyes_enabled") is True
             self.state_version += 1
 
     def trend_snapshot(self):
         with self._condition:
-            return list(self.trend)
+            return {"points": list(self.trend), "total": self.trend_count}
 
     def plan_models(self) -> list[str]:
         with self._condition:
@@ -69,27 +78,69 @@ class Session(InputQueue):
             self.model_plan = plan
         return plan[1]
 
-    def _install_models(self, server: str, names: list[str]) -> None:
-        def progress(note: str) -> None:
-            with self._condition:
-                self.install_note = note
+    def _check_model_change(self) -> None:
+        if self.installing or self.phase not in ("ready", "running") or (self.phase == "running" and self.model_pending):
+            raise ValueError("모델 준비나 전환이 끝난 뒤 다시 시도하세요.")
 
-        note = ""
+    def _schedule_model(self, name: str, note: str) -> None:
+        self.model_choice = name
+        self.model_plan = None
+        self.install_note = note
+        self.model_pending = True
+        self._condition.notify_all()
+
+    def requested_model(self) -> str | None:
+        with self._condition:
+            return self.model_choice if self.model_pending and not self._closed else None
+
+    def _progress(self, note: str) -> None:
+        with self._condition:
+            self.install_note = note
+
+    def use_gguf(self, name: str = "", *, stream=None, length: int = 0) -> None:
+        # 목록 조회와 파일 전송 동안에도 다른 탭의 대화·상태 확인은 계속된다.
+        server = gguf.local_url()
+        with self._condition:
+            self._check_model_change()
+            self.installing = True
+            self.model_plan = None
+            self.install_note = "모델 확인 중"
+        try:
+            if stream is not None:
+                name = gguf.register(server, stream, length, self._progress, self.exit_requested.is_set)
+            elif name:
+                gguf.verify_model(server, name)
+            with self._condition:
+                if not self.exit_requested.is_set():
+                    self._schedule_model(name, "")
+        except Exception as error:
+            self._progress(f"모델을 바꾸지 못했어요. {error}")
+            raise
+        finally:
+            with self._condition:
+                self.installing = False
+
+    def _install_models(self, server: str, names: list[str]) -> None:
+        installed = []
+        failure = ""
         try:
             for name in names:
                 if self.exit_requested.is_set():
                     return
-                progress(f"{model_profiles.short_name(name)} 다운로드 준비 중")
-                model_profiles.pull_model(server, name, progress, self.exit_requested.is_set)
-            note = "설치 완료 · " + ", ".join(map(model_profiles.short_name, names))
+                self._progress(f"{model_profiles.short_name(name)} 다운로드 준비 중")
+                model_profiles.pull_model(server, name, self._progress, self.exit_requested.is_set)
+                installed.append(model_profiles.short_name(name))
         except Exception as error:
-            note = f"설치를 마치지 못했어요. {error} · 모델 준비에서 다시 시도하세요."
+            failure = f"{model_profiles.short_name(name)} 설치 실패 · {error} · 모델 준비에서 다시 시도하세요."
         finally:
             with self._condition:
                 self.installing = False
                 self.model_plan = None
                 if not self.exit_requested.is_set():
-                    self.install_note = note
+                    if installed:
+                        self._schedule_model("", ("설치 완료 · " + ", ".join(installed) + "\n" + failure).strip())
+                    else:
+                        self.install_note = failure
 
     def action(self, data: dict) -> None:
         action, request_id = data.get("action"), data.get("id")
@@ -104,8 +155,9 @@ class Session(InputQueue):
                 self.start_requested.set()
                 self.close()
             elif action == "prepare_models" and self.phase in ("ready", "running"):
-                if self.installing:
-                    raise ValueError("이미 모델을 받고 있어요.")
+                self._check_model_change()
+                if self.model_choice:
+                    raise ValueError("GGUF 모델에서 기본 설정으로 돌아간 뒤 다운로드하세요.")
                 if not self.model_plan or not self.model_plan[1] or data.get("names") != self.model_plan[1]:
                     raise ValueError("설치 대상이 바뀌었어요. 모델 준비에서 다시 확인하세요.")
                 self.installing = True
@@ -113,6 +165,16 @@ class Session(InputQueue):
                 threading.Thread(target=self._install_models, args=self.model_plan, daemon=True).start()
                 self.model_plan = None
             elif action == "start" and self.phase == "ready" and type(data.get("observe")) is bool:
+                omitted = data.get("omit_recent", [])
+                if (not isinstance(omitted, list)
+                        or any(type(n) is not int or not 1 <= n <= len(self.recent) for n in omitted)
+                        or len(set(omitted)) != len(omitted)):
+                    raise ValueError("첫 질문에서 제외할 최근 대화를 다시 선택하세요.")
+                if omitted:
+                    if self.recent != load_recent_context():
+                        self.reload_saved_state()
+                        raise ValueError("최근 대화가 바뀌었어요. 제외할 대화를 다시 선택하세요.")
+                    self.recent_selection = RecentSelection(self.recent, tuple(sorted(omitted)))
                 self.observe = data["observe"]
                 self.phase = "loading"
                 self.start_requested.set()
@@ -170,7 +232,7 @@ class Session(InputQueue):
             self.cancel = False
             # 설정 변경은 쉬는 중에는 즉시 받고, 진행 중인 추론이나 쓰기는 중단하지 않는다.
             return self._condition.wait_for(
-                lambda: self.settings_request is not None or self.should_interrupt_idle(), timeout
+                lambda: self.model_pending or self.settings_request is not None or self.should_interrupt_idle(), timeout
             )
 
     def report(self, kind: str, value: object) -> None:
@@ -185,7 +247,10 @@ class Session(InputQueue):
                         self.report("notice", "화면 관찰을 켰어요." if value["eyes_enabled"] else "화면 관찰을 껐어요.")
                 # 다음 추론에서 미독 여부 등을 갱신해도 이미 보낸 시점의 기록은 유지한다.
                 if all(isinstance(value.get(key), (int, float)) for key in ("valence", "mood")):
-                    self.trend.append((datetime.now().isoformat(timespec="seconds"), self.turn,
+                    # 쉬는 동안에도 상태는 변한다. 직전 작업이 계속된 것처럼 연결하지 않는다.
+                    self.trend_count += 1
+                    turn = self.turn if self.activity else None
+                    self.trend.append((datetime.now().isoformat(timespec="seconds"), turn,
                                        value["valence"], value["mood"]))
                 self.state = deepcopy(value)
                 self.state_version += 1
@@ -194,6 +259,10 @@ class Session(InputQueue):
                     self.phase = "running"
             elif kind == "controls":
                 self.specs = value
+            elif kind == "model_done":
+                # 시작할 때 읽은 선택보다 나중에 다른 탭의 등록이 끝날 수 있다.
+                if self.model_choice == value:
+                    self.model_pending = False
             elif kind == "settings_done":
                 self.settings_error = value
                 self.settings_request = None
@@ -225,6 +294,8 @@ class Session(InputQueue):
             # 대화와 별개로 상태가 갱신된다. 이미 받은 긴 기억·화면 요약은 다시 보내지 않는다.
             snapshot = dict(
                 phase=self.phase, installing=self.installing, install_note=self.install_note,
+                model_choice=self.model_choice, model_pending=self.model_pending,
+                local_models=self.local_models,
                 activity=self.activity,
                 settings_pending=self.settings_request is not None,
                 settings_error=self.settings_error,
@@ -247,6 +318,7 @@ class Session(InputQueue):
                 snapshot["controls"] = self.specs
                 if self.phase == "ready":
                     snapshot["saved_conditions"] = saved_conditions(self.state.get("settings", {}))
+                    snapshot["recent"] = self.recent
             return snapshot
 
     def run(self) -> None:
@@ -256,7 +328,7 @@ class Session(InputQueue):
             try:
                 from main import main_loop
 
-                main_loop(ui=self, eyes_enabled=self.observe)
+                main_loop(ui=self, eyes_enabled=self.observe, recent_selection=self.recent_selection)
             except Exception as error:
                 with self._condition:
                     self.problem = f"{type(error).__name__} · {error}"

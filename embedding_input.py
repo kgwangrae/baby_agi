@@ -1,10 +1,12 @@
-"""원본 기록에서 검색에 쓸 짧은 표현을 만듭니다. 새 사실을 생성하지 않습니다."""
+"""사건 검색과 정서 평가에 쓸 입력을 원본에서 만듭니다."""
 
 from __future__ import annotations
 
+from bisect import bisect_right
+import math
 import os
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from tools import parse_emotion_prediction, remove_forbidden_han
 
@@ -14,7 +16,8 @@ def embedding_mode(*, emotion: bool = False) -> str:
         # 사건 검색만 바꾸는 실험에서 정서 입력 방식까지 따라 바뀌지 않게 한다.
         mode = os.getenv("AGI_EMOTION_VIEW", "").strip().lower()
         return mode if mode in {"raw", "compact", "without_retrieved"} else "blend"
-    return "raw" if os.getenv("AGI_EMBEDDING_VIEW", "").lower() == "raw" else "compact"
+    mode = os.getenv("AGI_EMBEDDING_VIEW", "").strip().lower()
+    return mode if mode in {"raw", "compact"} else "split"
 
 
 def _fits(encoder: Any, text: str) -> bool:
@@ -109,6 +112,10 @@ _MEMORY_HEADER = re.compile(
     r"^\[Memory ID: [^\]\n]+\]\s+\[(?:VIVID|DISTANT)/[^\]\n]+\]\s+"
     r"\(Source: (?P<source>[^\n)]*?), Recency: [^\n)]*\)\s*"
 )
+# 자율 회상에서 직접 고른 단서의 출처 표지(main.py, memory.py).
+RECALL_SEED_HEADER = re.compile(
+    r"^\[(?:Dream|Recall)\] \[Remembered source: (?P<memory_id>[^\]\n]+)\]\s+"
+)
 _VOLATILE_RECENCY = re.compile(
     r"(?m)^(\[Memory ID: [^\]\n]+\]\s+\[(?:VIVID|DISTANT)/[^\]\n]+\]\s+"
     r"\(Source: [^\n)]*?)Recency: [^,\n)]*,\s*"
@@ -156,9 +163,12 @@ def without_prediction(memory: str) -> str:
     if event is None or memory.count("[EPISODE]") + memory.count("[TRAUMA]") != 1:
         return memory
     prefix = memory[:event.start()]
-    if prefix and not re.fullmatch(
-        r"\[Memory ID: [^\]\n]+\]\s+\[(?:VIVID|DISTANT)/[^\]\n]+\]\s+"
-        r"\(Source: [^\n]*\)\s+", prefix,
+    if prefix and not (
+        RECALL_SEED_HEADER.fullmatch(prefix)
+        or re.fullmatch(
+            r"\[Memory ID: [^\]\n]+\]\s+\[(?:VIVID|DISTANT)/[^\]\n]+\]\s+"
+            r"\(Source: [^\n]*\)\s+", prefix,
+        )
     ):
         return memory
     document = memory[event.start():]
@@ -182,9 +192,13 @@ def without_prediction(memory: str) -> str:
             return memory
     return prefix + before + " | Thought: " + after
 
+
 def memory_view(encoder: Any, document: str) -> str:
-    if embedding_mode() == "raw":
+    mode = embedding_mode()
+    if mode == "raw":
         return document
+    if mode == "split":
+        return without_prediction(document)
     # 새 사건도 예측을 제외하고 한도에 들어오면 Experience 등 나머지 원문을 그대로 쓴다.
     # 옛 기록의 검색 입력은 유지한다.
     view = without_prediction(document) if " | Expect: next user input = " in document else document
@@ -195,7 +209,95 @@ def memory_view(encoder: Any, document: str) -> str:
 
 def query_view(encoder: Any, query: str) -> str:
     # 사용자가 기억 형식을 인용해 검색해도 저장용 필드로 오인하지 않습니다.
-    return query if embedding_mode() == "raw" else compact_parts(encoder, [(query, 1)])
+    return compact_parts(encoder, [(query, 1)]) if embedding_mode() == "compact" else query
+
+
+class SearchInput(NamedTuple):
+    view: str
+    parts: list[tuple[str, int]]  # 원문 구간과 상대 비중. 여러 구간이면 본문 토큰 수를 씁니다.
+
+    def metadata(self) -> dict[str, str | int]:
+        return dict(embedding_mode=embedding_mode(), embedding_view=self.view, embedding_chunks=len(self.parts))
+
+
+_BOUNDARY = re.compile(r"[.!?](?=\s)|\n| \| ")
+
+
+def search_input(encoder: Any, text: str, *, query: bool = False) -> SearchInput:
+    """토큰 한도에 맞춰 원문 전체를 겹치지 않게 나눕니다. 검색어에도 같은 한도를 씁니다."""
+    view = query_view(encoder, text) if query else memory_view(encoder, text)
+    tokenizer = getattr(encoder, "tokenizer", None)
+    limit = getattr(encoder, "max_seq_length", None)
+    if embedding_mode() != "split" or tokenizer is None or type(limit) is not int or _fits(encoder, view):
+        return SearchInput(view, [(view, 1)])
+
+    special = tokenizer.num_special_tokens_to_add(pair=False)
+    budget = limit - special
+    if budget <= 0:
+        raise ValueError("임베딩 입력에 본문을 담을 공간이 없습니다.")
+    ends = []
+    if getattr(tokenizer, "is_fast", False) is True:
+        spans = tokenizer(view, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+        ends = [end for _, end in spans]
+
+    parts = []
+    start = 0
+    while start < len(view):
+        # 한도에 가까운 문장·항목 경계를 우선합니다. 구간마다 시작 토큰이 달라질 수 있습니다.
+        stop = bisect_right(ends, start) + budget
+        end = ends[stop - 1] if stop < len(ends) else len(view)
+        if not ends or len(tokenizer.encode(view[start:end], add_special_tokens=True)) > limit:
+            lo = start
+            while lo < end:
+                mid = (lo + end + 1) // 2
+                if len(tokenizer.encode(view[start:mid], add_special_tokens=True)) <= limit:
+                    lo = mid
+                else:
+                    end = mid - 1
+        if end < len(view):
+            boundaries = _BOUNDARY.finditer(view, (start + end) // 2, end)
+            end = max((boundary.end() for boundary in boundaries), default=end)
+        piece = view[start:end]
+        count = len(tokenizer.encode(piece, add_special_tokens=True)) - special
+        if end <= start or not 0 <= count <= budget:
+            raise ValueError("기억을 임베딩 입력 한도 안에서 나눌 수 없습니다.")
+        if count:
+            parts.append((piece, count))
+        start = end
+    if not parts:
+        raise ValueError("임베딩할 본문이 없습니다.")
+    return SearchInput(view, parts)
+
+
+def _pool_parts(vectors: list[list[float]], parts: list[tuple[str, int]]) -> list[float]:
+    if len(parts) == 1:
+        return vectors[0]
+    # 조각 수와 관계없이 비중의 합은 1입니다. 짧은 끝 조각이 지나치게 큰 비중을 갖지 않게 합니다.
+    total = sum(count for _, count in parts)
+    weights = [count / total for _, count in parts]
+    center = [sum(w * x for w, x in zip(weights, axis, strict=True)) for axis in zip(*vectors, strict=True)]
+    # 평균만 쓰면 긴 사건의 벡터가 원점에 가까워져 제곱 거리 비교에서 유리해질 수 있습니다.
+    # 사건 벡터 길이의 제곱을 각 조각의 벡터 길이 제곱을 가중평균한 값에 맞춥니다.
+    length = math.hypot(*center)
+    target = math.sqrt(sum(w * math.hypot(*v) ** 2 for w, v in zip(weights, vectors, strict=True)))
+    return [x * target / length for x in center] if length else center
+
+
+def encode_search_inputs(encoder: Any, inputs: list[SearchInput]) -> list[list[float]]:
+    """모든 조각을 한꺼번에 계산하고 사건마다 검색 벡터 하나만 반환합니다."""
+    texts = [piece for item in inputs for piece, _ in item.parts]
+    if len(texts) == 1:
+        return [encoder.encode(texts[0]).tolist()]
+    vectors = encoder.encode(texts).tolist()
+    if len(vectors) != len(texts):
+        raise ValueError("모든 조각의 임베딩을 받지 못했습니다.")
+    results = []
+    start = 0
+    for item in inputs:
+        end = start + len(item.parts)
+        results.append(_pool_parts(vectors[start:end], item.parts))
+        start = end
+    return results
 
 
 def emotion_view(
