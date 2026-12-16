@@ -13,8 +13,8 @@ import unicodedata
 class SafeMathEvaluator(ast.NodeVisitor):
     """Small AST evaluator for deterministic calculator calls."""
 
-    MAX_ABS_RESULT = 1_000_000_000_000
-    MAX_POWER_EXPONENT = 100
+    # 큰 float의 크기보다 정수 연산·출력에 필요한 자원을 제한한다.
+    MAX_INTEGER_BITS = 4_096
     MAX_FACTORIAL_INPUT = 20
     MAX_COMBINATORIC_INPUT = 1_000
 
@@ -50,7 +50,7 @@ class SafeMathEvaluator(ast.NodeVisitor):
 
     def visit_Name(self, node: ast.Name) -> object:
         if node.id in self.ALLOWED_NAMES:
-            return self.ALLOWED_NAMES[node.id]
+            return self._ensure_safe_number(self.ALLOWED_NAMES[node.id])
         raise NameError(f"Unauthorized name: {node.id}")
 
     def visit_BinOp(self, node: ast.BinOp) -> float:
@@ -59,8 +59,8 @@ class SafeMathEvaluator(ast.NodeVisitor):
             raise ValueError(f"Unsupported operator: {operator_type.__name__}")
         left_value = self.visit(node.left)
         right_value = self.visit(node.right)
-        if operator_type is ast.Pow and abs(float(right_value)) > self.MAX_POWER_EXPONENT:
-            raise ValueError("Exponent is too large for the safe calculator.")
+        if operator_type is ast.Pow:
+            self._validate_power(left_value, right_value)
         return self._ensure_safe_number(self.BINARY_OPERATORS[operator_type](left_value, right_value))
 
     def visit_UnaryOp(self, node: ast.UnaryOp) -> float:
@@ -77,36 +77,50 @@ class SafeMathEvaluator(ast.NodeVisitor):
             raise ValueError("Only direct math function calls are allowed.")
 
         function_name = node.func.id
-        function = self.visit(node.func)
-        if function not in self.ALLOWED_NAMES.values():
+        function = self.ALLOWED_NAMES.get(function_name)
+        if not callable(function):
             raise ValueError("Only approved math functions are allowed.")
 
         arguments = [self.visit(argument) for argument in node.args]
         self._validate_function_call(function_name, arguments)
+        if (
+            function_name == "round" and len(arguments) == 2
+            and all(isinstance(value, int) for value in arguments)
+            and -arguments[1] > arguments[0].bit_length()
+        ):
+            # 이 자리까지 반올림하면 반드시 0이다. 거대한 10의 거듭제곱을 만들지 않는다.
+            return 0
         return self._ensure_safe_number(function(*arguments))
 
     def generic_visit(self, node: ast.AST) -> float:
         raise ValueError(f"Unsupported expression node: {type(node).__name__}")
 
     def _validate_function_call(self, function_name: str, arguments: list[float]) -> None:
-        if function_name == "pow" and len(arguments) >= 2 and abs(float(arguments[1])) > self.MAX_POWER_EXPONENT:
-            raise ValueError("Exponent is too large for the safe calculator.")
         if function_name == "factorial" and arguments and arguments[0] > self.MAX_FACTORIAL_INPUT:
-            raise ValueError("factorial input is too large for the safe calculator.")
+            raise ValueError(f"factorial input exceeds the calculation limit of {self.MAX_FACTORIAL_INPUT}.")
         if function_name in {"comb", "perm"} and any(argument > self.MAX_COMBINATORIC_INPUT for argument in arguments):
-            raise ValueError(f"{function_name} input is too large for the safe calculator.")
+            raise ValueError(f"{function_name} inputs exceed the calculation limit of {self.MAX_COMBINATORIC_INPUT}.")
+
+    def _validate_power(self, base: int | float, exponent: int | float) -> None:
+        # float 거듭제곱은 고정 크기다. 큰 정수 거듭제곱만 계산 전에 예상 크기를 확인한다.
+        if isinstance(base, int) and isinstance(exponent, int) and exponent >= 0 and abs(base) > 1:
+            if exponent > self.MAX_INTEGER_BITS / math.log2(abs(base)):
+                raise ValueError(
+                    f"Integer power exceeds the calculation limit of {self.MAX_INTEGER_BITS} bits. "
+                    "Use a smaller exponent or a floating-point base if an approximate result is sufficient."
+                )
 
     def _ensure_safe_number(self, value: object) -> float:
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise ValueError("Calculator result must be numeric.")
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError("Calculator result is not finite.")
-        if abs(value) > self.MAX_ABS_RESULT:
-            raise ValueError("Calculator result is too large.")
+        if isinstance(value, int) and value.bit_length() > self.MAX_INTEGER_BITS:
+            raise ValueError(f"Integer result exceeds the calculation limit of {self.MAX_INTEGER_BITS} bits.")
         return value
 
 
-def calculate_math(expression: str) -> str:
+def calculate_math(expression: str, *, raise_errors: bool = False) -> str:
     """
     Evaluate a small mathematical expression safely.
     Use this tool when precise calculation is needed.
@@ -124,7 +138,14 @@ def calculate_math(expression: str) -> str:
 
         result = SafeMathEvaluator().visit(parsed_expression)
         return str(result)
+    except OverflowError as error:
+        message = "Floating-point range exceeded. Use a scaled expression."
+        if raise_errors:
+            raise OverflowError(message) from error
+        return f"[Calculator Error] {message}"
     except Exception as error:
+        if raise_errors:
+            raise
         return f"[Calculator Error] {error}"
 
 FORBIDDEN_HAN_PATTERN = r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\U00020000-\U0002A6DF\U0002A700-\U0002B73F\U0002B740-\U0002B81F\U0002B820-\U0002CEAF\U0002CEB0-\U0002EBEF\U00030000-\U0003134F]"
@@ -192,6 +213,94 @@ def remove_forbidden_han(text: str) -> str:
     clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
     return clean_text.strip()
 
+
+def excerpt(text: str, limit: int, *, marker: str = " ... ") -> str:
+    """끝에 붙은 교정이나 결론도 남기고 생략한 곳을 표시한다."""
+    if len(text) <= limit:
+        return text
+    if limit <= len(marker) + 1:
+        return text[:max(0, limit)]
+    available = limit - len(marker)
+    head = available * 2 // 3
+    return text[:head] + marker + text[-(available - head):]
+
+
+def format_emotion_score(score: float) -> str:
+    # 사건 기억과 진단 화면에서 작은 예측이 정확히 0으로 보이지 않게 한다.
+    rounded = f"{score:.2f}"
+    return f"{score:.3g}" if score and rounded == "0.00" else rounded
+
+
+def emotion_scores(valence: float, arousal: float) -> dict[str, float]:
+    """관찰 직전의 각성으로 정서를 예측과 비교할 세 값으로 옮긴다."""
+    return {
+        "JOY": max(0.0, valence) * arousal,
+        "SAD": max(0.0, -valence) * (1.0 - arousal),
+        "ANG": max(0.0, -valence) * arousal,
+    }
+
+
+def parse_emotion_prediction(value: Any) -> dict[str, float] | None:
+    """빠진 예측을 0으로 채우면 실제로 보고한 세 값이 모두 0인 경우와 구별할 수 없다."""
+    if not isinstance(value, dict):
+        return None
+    scores = {}
+    for key in ("JOY", "SAD", "ANG"):
+        raw = value.get(key)
+        if isinstance(raw, bool):
+            return None
+        try:
+            score = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not 0.0 <= score <= 1.0:
+            return None
+        scores[key] = score
+    return scores
+
+
+def parse_complete_json_object(text: str) -> dict[str, Any] | None:
+    """Read a complete tool payload without repairing or rewriting its values."""
+    if not isinstance(text, str):
+        return None
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    def finite_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("JSON number is not finite.")
+        return number
+
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    clean_text = text.strip()
+    candidates = [clean_text]
+    fenced = re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", clean_text, re.IGNORECASE | re.S)
+    if fenced:
+        candidates.append(fenced.group(1))
+
+    for candidate in candidates:
+        try:
+            loaded = json.loads(
+                candidate,
+                object_pairs_hook=unique_object,
+                parse_float=finite_float,
+                parse_constant=reject_constant,
+            )
+        except (ValueError, RecursionError):
+            continue
+        return loaded if isinstance(loaded, dict) else None
+    return None
+
+
 def parse_json_object(text: str) -> dict[str, Any] | None:
     """Parse a model-emitted JSON object with light tail repair."""
     clean_text = normalize_model_punctuation(str(text or "").strip())
@@ -214,12 +323,9 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
     candidates.append(_close_json_tail(clean_text))
 
     for candidate in dict.fromkeys(candidate for candidate in candidates if candidate):
-        try:
-            loaded = json.loads(candidate)
-            if isinstance(loaded, dict):
-                return loaded
-        except json.JSONDecodeError:
-            continue
+        loaded = parse_complete_json_object(candidate)
+        if loaded is not None:
+            return loaded
 
     return None
 
@@ -261,9 +367,35 @@ def _close_json_tail(text: str) -> str:
     return clean_text
 
 
+def runtime_fields(data: dict, file_path: Path) -> tuple[dict, list, dict]:
+    """복원 직전과 다음 실행에서 직전 판단·설정 이력·미완료 쓰기를 같은 기준으로 읽는다."""
+    last_experience = data.get("last_experience", {})
+    if not isinstance(last_experience, dict):
+        raise ValueError(f"Expected a last_experience object in {file_path}.")
+    if last_experience.get("model_read") is False:
+        # 중단된 도구 결과는 다음 대화에서 이름과 처리 상태를 다시 읽는다.
+        result = last_experience.get("tool_result", {})
+        if not isinstance(result, dict) or not all(isinstance(result.get(k, ""), str) for k in ("name", "status")):
+            raise ValueError(f"{file_path}에서 직전 도구 결과를 읽을 수 없어요.")
+
+    setting_log = data.get("setting_log", [])
+    if not isinstance(setting_log, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("time"), str)
+        and isinstance(row.get("changes"), dict)
+        and all(isinstance(pair, list) and len(pair) == 2 for pair in row["changes"].values())
+        for row in setting_log
+    ):
+        raise ValueError(f"Expected a setting_log list in {file_path}.")
+
+    pending_writes = data.get("pending_writes", {})
+    if not isinstance(pending_writes, dict) or not all(isinstance(v, str) for v in pending_writes.values()):
+        raise ValueError(f"Expected a pending_writes object in {file_path}.")
+    return last_experience, setting_log, pending_writes
+
+
 def replace_state_file(source: Path, destination: Path) -> None:
     """Replace a completed state file without deleting the previous version first."""
-    # Windows에서는 debug.py 등의 짧은 읽기 작업과 파일 교체가 충돌할 수 있다.
+    # Windows에서는 진단 화면의 짧은 읽기 작업과 파일 교체가 충돌할 수 있다.
     # 접근 거부(5)도 이때 발생할 수 있으므로 짧게 재시도하고, 계속 실패하면 오류를 알린다.
     for _ in range(3):
         try:
@@ -276,15 +408,12 @@ def replace_state_file(source: Path, destination: Path) -> None:
     source.replace(destination)
 
 
-def write_fact(notepad: Any, key: str, value: str) -> str:
+def write_fact(notepad: Any, key: str, value: str) -> tuple[str, str]:
     """Write a deterministic fact through the guarded tool layer."""
-    clean_key = str(key or "").strip()
-    clean_value = str(value or "").strip()
+    clean_key = str(key if key is not None else "").strip()
+    clean_value = str(value if value is not None else "").strip()
 
     if not clean_key or not clean_value:
-        raise ValueError("write_fact expects key/value")
+        raise ValueError("항목 이름과 내용을 모두 적어 주세요.")
 
-    if notepad.add_fact(clean_key, clean_value):
-        return f"fact saved: {clean_key}"
-
-    raise ValueError("invalid fact")
+    return notepad.add_fact(clean_key, clean_value)

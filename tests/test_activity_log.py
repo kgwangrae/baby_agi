@@ -1,0 +1,99 @@
+"""활동 기록의 파일 저장·분할·기록 수준 검증."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from activity_log import ActivityLog
+
+
+class ActivityLogTest(unittest.TestCase):
+    def test_rotation_and_summary(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "summary"}):
+            with patch.object(ActivityLog, "SEGMENT_BYTES", 350):
+                log = ActivityLog({"model": "fixture"}, directory)
+                log.event("user", "hello")
+                log.event("activity", "rest")
+                log.event("model_request", {"messages": ["private"], "model": "fixture"})
+                log.event("model_response", {"message": "private", "eval_count": 2})
+            paths = sorted(log.directory.glob("*.jsonl"))
+            self.assertGreater(len(paths), 1)
+            rows = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["sequence"] for row in rows], list(range(1, len(rows) + 1)))
+            self.assertNotIn("private", json.dumps(rows))
+            self.assertNotIn("rest", [row["value"] for row in rows])
+            self.assertEqual(rows[-1]["work"], 1)
+            self.assertEqual(rows[-1]["value"]["eval_count"], 2)
+
+    def test_off_and_failed_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "off"}):
+                log = ActivityLog({}, directory)
+                log.event("user", "hello")
+                self.assertFalse(log.directory.exists())
+            with patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "detail"}):
+                log = ActivityLog({}, directory)
+                with patch.object(log, "_write", side_effect=OSError("fixture")):
+                    log.event("user", "hello")
+                self.assertTrue(log.failed)
+                log.event("user", "still running")
+
+
+    def test_malformed_record_and_command_grouping(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "detail"}):
+            with patch.object(ActivityLog, "SEGMENT_BYTES", 350):
+                log = ActivityLog({"model": "fixture"}, directory)
+                log.event("input", "/상태")
+                log.event("notice", "상태 안내")
+                log.event("command", {"handled": True})
+                log.event("input", "다음 작업")
+                log.event("model_response", {"bad": float("nan")})
+                log.event("finish", {"calls": 1})
+            paths = sorted(log.directory.glob("*.jsonl"))
+            rows = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
+            events = [row for row in rows if row["kind"] not in ("session_start", "segment_start")]
+            self.assertEqual([row["sequence"] for row in rows], list(range(1, len(rows) + 1)))
+            self.assertEqual([row["work"] for row in events], [1, 1, 1, 2, 2, 2])
+            self.assertEqual(events[-2]["kind"], "record_error")
+            self.assertEqual(events[-1]["kind"], "finish")
+            self.assertFalse(log.failed)
+
+
+    def test_summary_keeps_lookup_ids_and_separates_cold_review_work(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "summary"}):
+            log = ActivityLog({}, directory)
+            log.event("activity", "cold_review")
+            log.event("model_request", {"purpose": "cold_review", "messages": ["private"]})
+            log.event("cold_review_done", {"status": "unchanged"})
+            log.event("input", "next")
+            log.event("emotion_candidates", {"embedding_view": "private", "candidates": [{"id": "emo_a"}]})
+            assessment = {"embedding_view": "private", "sources": [{"excerpt": "private"}], "error": None}
+            log.event("tool_assessment", assessment)
+            log.event("inference", {
+                "assessment": assessment,
+                "memories": [{"memory_id": "mem_a", "text": "private"}],
+                "initial_context": {"facts": "private"}, "thought": "note", "prompt_tokens": 12,
+            })
+            self.assertIn("sources", assessment)  # 같은 평가를 앱에도 보낸다.
+            self.assertEqual(assessment["embedding_view"], "private")
+            log.event("finish", {"calls": 1})
+            rows = [
+                json.loads(line)
+                for path in sorted(log.directory.glob("*.jsonl"))
+                for line in path.read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertNotIn("private", json.dumps(rows))
+            review = next(row for row in rows if row["kind"] == "cold_review_done")
+            inference = next(row for row in rows if row["kind"] == "inference")
+            candidates = next(row for row in rows if row["kind"] == "emotion_candidates")
+            self.assertEqual(candidates["value"]["candidates"], [{"id": "emo_a"}])
+            self.assertEqual(review["work"], 1)
+            self.assertEqual(inference["work"], 2)
+            self.assertEqual(inference["value"]["memory_ids"], ["mem_a"])
+            self.assertEqual(inference["value"]["prompt_tokens"], 12)
+            self.assertEqual(inference["value"]["thought"], "note")
+
+
+if __name__ == "__main__":
+    unittest.main()

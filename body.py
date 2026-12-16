@@ -4,16 +4,24 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from experiment import DEFAULTS
+
 
 @dataclass
 class BodyState:
-    """Shared physical arousal/fatigue state driven by emotion and memory work."""
+    """Shared physical state driven by work, emotional stimuli and actual rest."""
 
     # --- 기억 작업과 피로도 ---
     MEMORY_WORK_UNIT = 0.018  # 기억 입출력 1단위가 피로도에 남기는 기본 흔적
-    DIGESTION_UNIT = 0.055  # 단기 기억이 정리되어 비워질 때 줄어드는 피로도 단위
     MIN_MEMORY_AROUSAL_LOAD = 0.25  # 낮은 각성 상태에서도 꿈/기억 정리는 완전히 공짜가 아님
     MAX_WRITE_STIMULUS_LOAD = 3.00  # arousal/valence/surprise 합산 자극이 숫자 폭주로 번지지 않게 막는 물리 상한
+
+    # 추론 비용과 반감기(초)는 가상 몸의 초기 실험값입니다(#5·#6·#39).
+    # 느린 장비에서 같은 생각을 했다는 이유로 더 지치지 않도록 호출당 비용을 둡니다.
+    REASONING_FATIGUE_COST = DEFAULTS["REASONING_FATIGUE_COST"]
+    SLEEP_RECOVERY_HALF_LIFE = DEFAULTS["SLEEP_RECOVERY_HALF_LIFE"]
+    AWAKE_RECOVERY_HALF_LIFE = 3600.0
+    AROUSAL_RECOVERY_HALF_LIFE = 180.0
 
     # 기억 종류별 저장 부담. 사실/위협/놀람은 더 오래 붙잡히므로 저장 흔적도 조금 더 무겁게 봅니다.
     KIND_WRITE_FATIGUE_BONUS = {
@@ -29,10 +37,12 @@ class BodyState:
     # --- 수면 압력 ---
     SLEEP_PRESSURE_SWITCH_POINT = 0.0  # fatigue가 각성 장벽을 넘으면 수면 압력이 양수로 전환됨
     SLEEP_PRESSURE_MOMENTUM = 0.70  # 수면 관성 : 잦은 수면/기상 전환을 줄임
-    MIN_SLEEP_FATIGUE = 0.35  # 이 정도 피로 전에는 각성이 낮아도 바로 잠들지 않게 하는 기본 수면 문턱
+    SLEEP_MOMENTUM_REFERENCE_SECONDS = 15.0  # 기존 한 루프의 관성을 실제 경과시간으로 환산
+    MIN_SLEEP_FATIGUE = DEFAULTS["MIN_SLEEP_FATIGUE"]  # 이 정도 피로 전에는 각성이 낮아도 바로 잠들지 않게 하는 기본 수면 문턱
     HIGH_AROUSAL_SLEEP_DELAY = 0.60  # 과각성이 수면을 미루는 추가 장벽. fatigue=1.0을 완전히 이기지는 못함
-    MIN_DIGESTION_RECOVERY_RATE = 0.25  # 과각성 상태에서도 기억 정리가 남기는 최소 회복 비율
-    DIGESTION_AROUSAL_RELIEF_UNIT = 0.020  # 기억 정리가 성공했을 때 각성도를 함께 낮추는 기본 완화량
+    THOUGHT_TRANSITION_WIDTH = 0.25  # 기상 문턱 앞에서 사고 여력이 부드럽게 열리는 수면 압력 폭
+    MIN_THOUGHT_READINESS = 0.10
+    SLEEP_TOOL_READINESS = 0.50
     PROMPT_LEVEL_COUNT = 5
 
     arousal: float = 0.0
@@ -69,6 +79,7 @@ class BodyState:
             "fatigue_delta": round(self.fatigue_delta, 4),
             "arousal_barrier": round(self.arousal_barrier, 4),
             "sleep_pressure": round(self.sleep_pressure, 4),
+            "thought_readiness": round(self.thought_readiness, 4),
             "asleep": self.asleep,
             "sleep_source": self.sleep_source,
             "sleep_fatigue_floor": round(self.sleep_fatigue_floor, 4),
@@ -109,6 +120,24 @@ class BodyState:
             return
         self._add_fatigue(self._work_cost(math.log1p(safe_count) * max(0.0, self.coerce_float(effort, 1.0))))
 
+    def on_reasoning_call(self) -> None:
+        """Charge each actual model attempt once, including dreams and failed calls."""
+        self._add_fatigue(self.REASONING_FATIGUE_COST)
+
+    def recover(self, rest_seconds: float) -> None:
+        """Recover over an idle interval supplied by the runtime, in seconds."""
+        elapsed = max(0.0, self.coerce_float(rest_seconds))
+        if elapsed <= 0.0:
+            return
+
+        # 반감기만큼 쉬면 남은 피로가 절반이 됩니다. 기억이 없어도 회복하며,
+        # 기억을 만들고 지우는 작업 자체에는 별도 회복 보너스를 주지 않습니다.
+        # 모델·도구 실행시간과 종료 중의 시간은 호출자가 휴식에서 제외합니다.
+        half_life = self.SLEEP_RECOVERY_HALF_LIFE if self.asleep else self.AWAKE_RECOVERY_HALF_LIFE
+        remaining_fatigue = self.fatigue * (2.0 ** (-elapsed / half_life))
+        self._add_fatigue(remaining_fatigue - self.fatigue)
+        self.arousal *= 2.0 ** (-elapsed / self.AROUSAL_RECOVERY_HALF_LIFE)
+
     def on_memory_write(
             self,
             *,
@@ -126,17 +155,6 @@ class BodyState:
         intensity = 1.0 + self._clamp(stimulus_load, 0.0, self.MAX_WRITE_STIMULUS_LOAD)
         intensity += self.KIND_WRITE_FATIGUE_BONUS.get(clean_kind, 0.0)
         self._add_fatigue(self._work_cost(intensity))
-
-    def on_memory_digest(self, *, removed_hot_count: int, refined_count: int = 0) -> None:
-        total_change = max(0, int(self.coerce_float(removed_hot_count, 0.0))) + max(0, int(self.coerce_float(refined_count, 0.0)))
-        if total_change <= 0:
-            return
-
-        digest_size = math.log1p(total_change)
-        recovery_rate = self.MIN_DIGESTION_RECOVERY_RATE + ((1.0 - self.MIN_DIGESTION_RECOVERY_RATE) * (1.0 - self.arousal))
-        recovery = self.DIGESTION_UNIT * digest_size * recovery_rate
-        self._add_fatigue(-recovery)
-        self.arousal = self._clamp(self.arousal - (self.DIGESTION_AROUSAL_RELIEF_UNIT * digest_size), 0.0, 1.0)
 
     def mark_sleeping(self, source: str) -> None:
         if not self.asleep:
@@ -164,10 +182,47 @@ class BodyState:
     def sleep_pressure(self) -> float:
         return self.fatigue - self.arousal_barrier
 
-    def update_sleep_pressure_momentum(self) -> float:
+    @property
+    def thought_readiness(self) -> float:
+        """Available thought activity (0..1), distinct from permission to use tools."""
+        available_energy = 1.0 - self.fatigue
+        if not self.asleep:
+            return available_energy
+
+        # 기상 문턱까지 남은 압력을 0~1로 바꿉니다. 깊은 수면에서는 정확히 0,
+        # 문턱 근처에서는 1입니다. Smoothstep은 양 끝의 기울기가 0인 S자 곡선입니다.
+        wake_proximity = self._clamp(1.0 - self.sleep_pressure / self.THOUGHT_TRANSITION_WIDTH, 0.0, 1.0)
+        sleep_activation = wake_proximity * wake_proximity * (3.0 - 2.0 * wake_proximity)
+        # 각성만 높고 몸은 지친 경우에도 꿈/독백이 폭주하지 않도록 남은 여력을 곱합니다.
+        return sleep_activation * available_energy
+
+    @property
+    def can_think(self) -> bool:
+        # 모델 능력은 그대로 두고, 몸이 추가 사고를 이어갈 여력만 판단합니다.
+        return self.thought_readiness >= self.MIN_THOUGHT_READINESS
+
+    def tool_block_reason(self, tool_name: str, *, is_dream: bool = False) -> str:
+        """Check current capacity and the proposal's origin before execution."""
+        if self.asleep and self.sleep_source == "manual":
+            return "Tools are paused during manual sleep. Use /wake first."
+        if not self.can_think:
+            return "Not enough energy to act; rest is needed."
+        if self.asleep or is_dream:
+            if tool_name != "calculate_math":
+                return "Only the calculator can run during sleep or a dream."
+            if self.thought_readiness < self.SLEEP_TOOL_READINESS:
+                return "Sleep is still too deep to use the calculator."
+        # 깨어 있을 때는 값싼 도구가 부담을 덜 수 있으므로 도구별 피로 문턱을 더하지 않습니다.
+        return ""
+
+    def update_sleep_pressure_momentum(self, elapsed_seconds: float) -> float:
+        elapsed = max(0.0, self.coerce_float(elapsed_seconds))
+        # 판정 함수를 여러 번 읽어도 시간이 더 흐르지는 않습니다.
+        # 호출자는 실제 휴식 구간마다 한 번 갱신하고, 이후 수면/기상을 판정합니다.
+        old_weight = self.SLEEP_PRESSURE_MOMENTUM ** (elapsed / self.SLEEP_MOMENTUM_REFERENCE_SECONDS)
         self.sleep_pressure_momentum = self._clamp(
-            (self.sleep_pressure_momentum * self.SLEEP_PRESSURE_MOMENTUM)
-            + (self.sleep_pressure * (1.0 - self.SLEEP_PRESSURE_MOMENTUM)),
+            (self.sleep_pressure_momentum * old_weight)
+            + (self.sleep_pressure * (1.0 - old_weight)),
             -1.0,
             1.0,
         )
@@ -176,19 +231,26 @@ class BodyState:
     def should_auto_sleep(self) -> bool:
         if self.asleep:
             return False
-        return self.update_sleep_pressure_momentum() > self.SLEEP_PRESSURE_SWITCH_POINT
+        return self.sleep_pressure_momentum > self.SLEEP_PRESSURE_SWITCH_POINT
 
     def should_auto_wake(self) -> bool:
         if not self.asleep or self.sleep_source == "manual":
             return False
-        return self.update_sleep_pressure_momentum() < self.SLEEP_PRESSURE_SWITCH_POINT
+        return self.sleep_pressure_momentum < self.SLEEP_PRESSURE_SWITCH_POINT
 
     def to_prompt_context(self) -> str:
+        sleep_state = "awake"
+        if self.asleep:
+            sleep_state = (
+                "sleeping (manual, tools paused until /wake)" if self.sleep_source == "manual"
+                else "sleeping (automatic)"
+            )
         return (
             f"Arousal: {self.arousal:.2f} ({self._level_text(self.arousal)}); "
             f"Fatigue: {self.fatigue:.2f} ({self._level_text(self.fatigue)}); "
             f"Sleep pressure: {self.sleep_pressure:+.2f}; "
-            f"State: {'sleeping' if self.asleep else 'awake'}"
+            f"Thought readiness: {self.thought_readiness:.2f}; "
+            f"State: {sleep_state}"
         )
 
     def _work_cost(self, intensity: float) -> float:

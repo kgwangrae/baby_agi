@@ -1,0 +1,447 @@
+"""실제 모델·DB 없이 모델 연결과 터미널 입출력을 확인한다."""
+
+import importlib.util
+import io
+import os
+from pathlib import Path
+import sys
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+
+def load_module(name):
+    path = Path(__file__).resolve().parents[1] / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"loading_test_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {spec.name: module}):
+        spec.loader.exec_module(module)
+    return module
+
+
+class LoadingIntegrationTests(unittest.TestCase):
+    def test_failed_emotion_lookup_cannot_write_a_new_record(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            emotion = load_module("emotion")
+        with patch.object(emotion.EmotionEngine, "_open_chroma_client"):
+            engine = emotion.EmotionEngine(encoder=Mock())
+        engine.CHROMA_RETRY_BASE_DELAY = 0
+        engine.db.count.return_value = 5
+        for failure in (OSError("read failed"), {"distances": [[]], "metadatas": [[]]}):
+            with self.subTest(failure=failure):
+                engine.db.query.side_effect = failure if isinstance(failure, Exception) else None
+                engine.db.query.return_value = failure
+                with self.assertRaises((OSError, ValueError)):
+                    engine.evaluate("", "입력", "", False, dict(JOY=1, SAD=0, ANG=0))
+                engine.db.upsert.assert_not_called()
+
+    def test_report_distinguishes_missing_prediction_from_a_write_of_zero(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            emotion = load_module("emotion")
+        with patch.object(emotion.EmotionEngine, "_open_chroma_client"):
+            engine = emotion.EmotionEngine(encoder=Mock())
+        engine.encoder.encode.return_value.tolist.return_value = [1.0]
+        engine.db.count.return_value = 1
+        engine.db.query.return_value = {
+            "distances": [[0]], "metadatas": [[{"valence": 0}]], "ids": [["seed_1"]], "documents": [["단서"]],
+        }
+        engine.LEARNING_THRESHOLD = 0
+        engine.SURPRISE_ENCODING_GAIN = 0
+        report = {}
+        engine.evaluate("", "입력", "", False, None, assessment=report)
+        self.assertIsNone(report["error"])
+        self.assertEqual(report["sources"], [dict(id="seed_1", share=1, valence=0, excerpt="단서")])
+        self.assertIsNone(report["stored"])
+        engine.db.upsert.assert_not_called()
+        engine.evaluate("", "입력", "", False, dict(JOY=1, SAD=0, ANG=0), assessment=report)
+        engine.db.upsert.assert_called_once()
+        self.assertEqual(report["stored"], 0)
+
+        # 관찰용 전후값을 받아도 내부 해석을 새 외부 경험으로 쓰거나 두 번 조회하지 않는다.
+        before = dict(valence=engine.valence, arousal=engine.arousal, mood=engine.mood)
+        engine.db.upsert.reset_mock()
+        queries = engine.db.query.call_count
+        engine.evaluate("", "", "생각", False, dict(JOY=1, SAD=0, ANG=0),
+                        allow_learning=False, assessment=report)
+        self.assertEqual(report["before"], before)
+        self.assertEqual(report["after"]["valence"], engine.valence)
+        self.assertEqual(report["learning_reason"], "internal")
+        self.assertFalse(report["allow_learning"])
+        self.assertIsNone(report["stored"])
+        self.assertEqual(engine.db.query.call_count, queries + 1)
+        engine.db.upsert.assert_not_called()
+
+        # 평가할 입력이 없으면 예측이 있어도 오차·검색 근거를 만든 것처럼 기록하지 않는다.
+        queries = engine.db.query.call_count
+        for allow_learning in (True, False):
+            engine.evaluate("", "", "", False, dict(JOY=1, SAD=0, ANG=0),
+                            allow_learning=allow_learning, assessment=report)
+            self.assertEqual(report["learning_reason"], "no_input")
+            self.assertIsNone(report["error"])
+            self.assertNotIn("estimate", report)
+        self.assertEqual(engine.db.query.call_count, queries)
+        engine.db.upsert.assert_not_called()
+
+    def test_emotion_comparison_changes_only_the_lookup_input_for_messages(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            emotion = load_module("emotion")
+        with patch.object(emotion.EmotionEngine, "_open_chroma_client"):
+            engine = emotion.EmotionEngine(encoder=Mock(max_seq_length=None))
+        engine.encoder.encode.return_value.tolist.return_value = [1.0]
+        engine.db.count.return_value = 1
+        engine.db.query.return_value = {"distances": [[0]], "metadatas": [[{"valence": 0}]]}
+        engine.LEARNING_THRESHOLD = 0
+        inputs = dict(visual_summary="화면", user_message="교정", internal_thought="생각",
+                      is_silence=False, expected_emotions=dict(JOY=1, SAD=0, ANG=0),
+                      retrieved_memory_context="과거 대화")
+        with patch.dict(os.environ, AGI_EMOTION_VIEW="compact"):
+            engine.peek_evaluate(**inputs)
+            self.assertIn("과거 대화", engine.encoder.encode.call_args.args[0])
+        with patch.dict(os.environ, AGI_EMOTION_VIEW="without_retrieved"):
+            engine.peek_evaluate(**inputs)
+            preview = engine.encoder.encode.call_args.args[0]
+            report = {}
+            engine.evaluate(**inputs, assessment=report)
+            saved = engine.db.upsert.call_args.kwargs
+            self.assertIn("과거 대화", saved["documents"][0])
+            self.assertEqual(saved["metadatas"][0]["embedding_view"], preview)
+            self.assertTrue(report["excluded_retrieved"])
+            self.assertEqual(report["embedding_view"], preview)
+            self.assertNotIn("과거 대화", preview)
+            for cue in ("화면", "교정", "생각"):
+                self.assertIn(cue, preview)
+            engine.peek_evaluate(**{**inputs, "user_message": ""})
+            self.assertIn("과거 대화", engine.encoder.encode.call_args.args[0])
+
+        with patch.dict(os.environ, AGI_EMBEDDING_VIEW="raw"):
+            os.environ.pop("AGI_EMOTION_VIEW", None)
+            self.assertEqual(emotion.embedding_mode(emotion=True), "blend")
+            self.assertEqual(emotion.embedding_mode(), "raw")
+            engine.CURRENT_VIEW_WEIGHT = 0.2
+            engine.encoder.encode.return_value.tolist.return_value = [[5., 0.], [0., 5.]]
+            engine.peek_evaluate(**inputs)
+            current, together = engine.encoder.encode.call_args.args[0]
+            self.assertEqual(current, preview)
+            self.assertIn("과거 대화", together)
+            self.assertEqual(engine.db.query.call_args.kwargs["query_embeddings"], [[1., 4.]])
+            report = {}
+            engine.db.reset_mock()
+            engine.evaluate(**inputs, assessment=report)
+            engine.db.query.assert_called_once()
+            engine.db.upsert.assert_called_once()
+            self.assertEqual(report["current_weight"], 0.2)
+            saved = engine.db.upsert.call_args.kwargs
+            self.assertEqual(saved["embeddings"], [[1., 4.]])
+            self.assertIn("과거 대화", saved["documents"][0])
+            self.assertEqual(saved["metadatas"][0]["embedding_view"], report["embedding_view"])
+            self.assertIn("20%", report["embedding_view"])
+            self.assertIn("80%", report["embedding_view"])
+            self.assertEqual(saved["metadatas"][0]["embedding_mode"], "blend")
+            self.assertEqual(saved["metadatas"][0]["current_weight"], 0.2)
+
+            for weight in (0, 1):
+                engine.CURRENT_VIEW_WEIGHT = weight
+                engine.encoder.encode.reset_mock()
+                engine.encoder.encode.return_value.tolist.return_value = [1., 0.]
+                engine.peek_evaluate(**inputs)
+                engine.encoder.encode.assert_called_once()
+                chosen = engine.encoder.encode.call_args.args[0]
+                self.assertIsInstance(chosen, str)
+                self.assertEqual("과거 대화" in chosen, weight == 0)
+
+            engine.encoder.encode.return_value.tolist.return_value = [1., 0.]
+            engine.db.reset_mock()
+            engine.evaluate(**{**inputs, "user_message": "", "retrieved_memory_context": "",
+                               "observation": "도구 결과"}, assessment=report)
+            self.assertNotIn("current_weight", report)
+            self.assertEqual(engine.db.upsert.call_args.kwargs["metadatas"][0]["embedding_mode"], "compact")
+
+    def test_initial_limit_preserves_search_pool_and_deliberate_recall(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        body = Mock()
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(body_state=body, encoder=Mock(max_seq_length=None))
+        manager.hot_storage, manager.cold_storage = Mock(), Mock()
+        manager.cold_storage.count.return_value = 0
+        manager.hot_storage.count.return_value = 12
+        keys = [f"mem_{i}" for i in range(8)]
+        manager.hot_storage.query.return_value = dict(
+            ids=[keys], documents=[keys], metadatas=[[{} for _ in keys]], distances=[list(range(8))],
+        )
+        for limit, detail, expected in [(2, False, 2), (1, False, 1), (1, True, 4)]:
+            manager.INITIAL_EPISODE_COUNT = limit
+            found = manager.retrieve_memory("질문", detail=detail)
+            self.assertEqual(found.errors, [])
+            self.assertEqual(len(found.memories), expected)
+            self.assertEqual(manager.hot_storage.query.call_args.kwargs["n_results"], 8)
+            body.on_memory_read.assert_called_with(expected)
+
+    def test_placeholder_in_a_correction_survives_storage_and_cleanup(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(encoder=Mock())
+        manager.hot_storage, manager.cold_storage = Mock(), Mock()
+        doc = "[EPISODE] Context: N/A는 결측입니다. | Spoke: N/A"
+        manager.store_memory(doc, "", 1.0)
+        row = manager.hot_storage.add.call_args.kwargs
+        self.assertEqual(row["documents"], [doc])
+        manager.cold_storage.get.return_value = {"ids": [], "metadatas": []}
+        manager.hot_storage.count.return_value = manager.RESTRUCTURE_BATCH_SIZE + 1
+        manager.hot_storage.get.return_value = {
+            "ids": [row["ids"][0], "empty"], "documents": [doc, "Context: N/A | Spoke: N/A"],
+            "metadatas": [row["metadatas"][0], {}],
+        }
+        with patch.object(memory.random, "betavariate", return_value=0.99):
+            manager.restructure_hierarchical_memory(Mock())
+        self.assertEqual(manager.hot_storage.get.call_args.kwargs["offset"], 1)
+        manager.hot_storage.delete.assert_called_once_with(ids=["empty"])
+
+    def test_archive_honors_interrupt_until_storage_starts(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(encoder=Mock())
+        candidates = [("a", "first episode", {}), ("b", "second episode", {})]
+
+        cortex = Mock()
+        cortex.compress_memories.return_value = "Context: N/A | Spoke: N/A"
+        self.assertEqual(manager._archive_hot_memories(candidates, cortex), 0)
+        manager.cold_storage.upsert.assert_not_called()
+        manager.hot_storage.delete.assert_not_called()
+
+        for stage in ("compress", "embed", "store"):
+            with self.subTest(stage=stage):
+                interrupted = False
+
+                def finish(step, value):
+                    def run(*args, **kwargs):
+                        nonlocal interrupted
+                        interrupted |= step == stage
+                        return value
+                    return run
+
+                cortex = Mock()
+                cortex.compress_memories.side_effect = finish("compress", "summary")
+                manager.encoder.encode.side_effect = finish("embed", Mock())
+                manager.cold_storage = Mock()
+                manager.hot_storage = Mock()
+                manager.cold_storage.upsert.side_effect = finish("store", None)
+                moved = manager._archive_hot_memories(candidates, cortex, should_interrupt=lambda: interrupted)
+                self.assertTrue(interrupted)
+                if stage == "store":
+                    self.assertEqual(moved, 2)
+                    manager.hot_storage.delete.assert_called_once_with(ids=["a", "b"])
+                else:
+                    self.assertEqual(moved, 0)
+                    manager.cold_storage.upsert.assert_not_called()
+                    manager.hot_storage.delete.assert_not_called()
+
+    def test_archive_keeps_record_times_and_resumes_only_the_interrupted_move(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(encoder=Mock())
+        manager.CHROMA_RETRY_BASE_DELAY = 0
+        rows = [
+            ("a", "가람은 천 원", {"time": "20261201_120000", "source_ids": '["earlier"]'}),
+            ("b", "가람은 오늘부터 원", {"time": "20261202_120000"}),
+        ]
+        cortex = Mock()
+        cortex.compress_memories.return_value = "단위 변경"
+        manager.hot_storage.delete.side_effect = OSError("interrupted")
+        with self.assertRaises(OSError):
+            manager._archive_hot_memories(rows, cortex)
+        prompt = cortex.compress_memories.call_args.args[0]
+        for _, _, metadata in rows:
+            self.assertIn(metadata["time"], prompt)
+        archive = manager.cold_storage.upsert.call_args.kwargs
+        self.assertTrue(archive["metadatas"][0]["move_pending"])
+        manager.cold_storage.get.return_value = archive
+        manager.hot_storage.delete.reset_mock(side_effect=True)
+        manager.hot_storage.count.return_value = 0
+        manager.restructure_hierarchical_memory(cortex)
+        manager.hot_storage.delete.assert_called_once_with(ids=["a", "b"])
+        cortex.compress_memories.assert_called_once()
+
+    def test_recollection_update_keeps_archived_document_and_metadata(self):
+        with patch.dict(sys.modules, {"chromadb": Mock(), "sentence_transformers": Mock()}):
+            memory = load_module("memory")
+        with patch.object(memory.MemoryManager, "_open_chroma_client"):
+            manager = memory.MemoryManager(encoder=Mock())
+
+        original = "과거의 경험 기록 " * 100 + "끝"
+        metadata = {"time": "20260501_120000", "source": "experience", "kind": "episode",
+                    "arousal": 0.6, "valence": -0.4, "source_ids": "[]"}
+        stored = dict(metadata)
+        cold = manager.cold_storage
+        cold.count.return_value = 1
+        cold.query.return_value = {
+            "ids": [["mem_old"]], "documents": [[original]], "metadatas": [[stored]], "distances": [[0.1]],
+        }
+        manager._recent_review_evidence = Mock(return_value=[("20261205_120000", "mem_new", "새 경험", [0.1])])
+
+        def update(**kwargs):
+            self.assertEqual(set(kwargs), {"ids", "metadatas"})
+            self.assertEqual(kwargs["ids"], ["mem_old"])
+            stored.update(kwargs["metadatas"][0])
+
+        cold.update.side_effect = update
+        cold.get.side_effect = lambda **kwargs: {"ids": ["mem_old"], "metadatas": [dict(stored)]}
+        cortex = Mock()
+        cortex.compress_memories.return_value = "짧은 회상"
+        first = manager.review_cold_memory(cortex, "current")
+        self.assertEqual(first["status"], "changed")
+        self.assertEqual(first["original_text"], original)
+        self.assertEqual(first["original_time"], metadata["time"])
+        self.assertEqual(first["review_input"], cortex.compress_memories.call_args.args[0])
+        self.assertEqual(first["evidence_excerpt"], "새 경험")
+        self.assertEqual(first["evidence_time"], "20261205_120000")
+        self.assertIn(metadata["time"], cortex.compress_memories.call_args.args[0])
+        self.assertEqual(stored["review_text"], "짧은 회상")
+        self.assertEqual(stored["review_evidence_id"], "mem_new")
+        self.assertEqual(stored["review_evidence_excerpt"], "새 경험")
+        self.assertEqual({key: stored[key] for key in metadata}, metadata)
+        cold.delete.assert_not_called()
+        cold.upsert.assert_not_called()
+
+        # 유지하면 활동 기록에도 실제 남은 표현이 보입니다.
+        manager._recent_review_evidence.return_value = [("20261205_123000", "mem_next", "별개 경험", [0.1])]
+        cortex.compress_memories.return_value = "UNCHANGED"
+        record = manager.review_cold_memory(cortex, "current")
+        self.assertEqual(record["status"], "unchanged")
+        self.assertEqual(record["review"], "짧은 회상")
+        self.assertEqual(record["evidence_id"], "mem_next")
+        self.assertEqual(record["review_evidence_id"], "mem_new")
+        self.assertEqual(record["evidence_excerpt"], "별개 경험")
+        self.assertEqual(record["review_evidence_excerpt"], "새 경험")
+        self.assertEqual(first["evidence_excerpt"], "새 경험")
+        self.assertEqual(stored["review_evidence_id"], "mem_new")
+
+        # 출력 한도보다 긴 원문도 다시 베껴 쓰지 않고 이전 해석만 제거합니다.
+        manager._recent_review_evidence.return_value = [("20261205_130000", "mem_later", "후속 경험", [0.1])]
+        cortex.compress_memories.return_value = "USE_ORIGINAL"
+        restored = manager.review_cold_memory(cortex, "current")
+        self.assertEqual(restored["status"], "changed")
+        self.assertEqual(restored["original_text"], original)
+        self.assertEqual(restored["review"], "")
+        self.assertEqual(restored["review_evidence_excerpt"], "")
+        self.assertEqual(stored["review_text"], "")
+        self.assertEqual(stored["review_evidence_id"], "")
+        self.assertEqual({key: stored[key] for key in metadata}, metadata)
+        cold.delete.assert_not_called()
+        cold.upsert.assert_not_called()
+
+    def test_main_processes_input_before_eof(self):
+        stubs = {}
+        for name, symbols in {
+            "emotion": ("EmotionEngine",),
+            "memory": ("FactNotepad", "MemoryManager", "MemoryRetrieval", "RetrievedMemory"),
+            "perception": ("VisualObserver",),
+            "reasoning": ("ReasoningEngine",),
+        }.items():
+            stubs[name] = types.ModuleType(name)
+            for symbol in symbols:
+                setattr(stubs[name], symbol, Mock())
+        with patch.dict(sys.modules, stubs):
+            app = load_module("main")
+
+        ui = Mock()
+        ui.requested_settings.return_value = None
+        ui.get_and_clear.side_effect = ["마지막 입력", None]
+        with (
+            patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "off"}),
+            patch.object(app.RuntimeState, "load", return_value=app.RuntimeState()),
+            patch.object(app, "_load_recent_context"),
+            patch.object(app, "_handle_command", return_value=True) as dispatch,
+            patch.object(app, "_write_runtime_state") as save_state,
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            app.main_loop(interval_sec=0, ui=ui)
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[0], "마지막 입력")
+        ui.wait.assert_called_once_with(0)
+        self.assertEqual(save_state.call_count, 2)
+        ui.close.assert_called_once()
+
+    def test_engines_share_only_the_encoder_and_keep_separate_databases(self):
+        chroma = types.ModuleType("chromadb")
+        transformers = types.ModuleType("sentence_transformers")
+        transformers.SentenceTransformer = Mock(side_effect=AssertionError("Unexpected model load"))
+        with patch.dict(sys.modules, {"chromadb": chroma, "sentence_transformers": transformers}):
+            emotion = load_module("emotion")
+            memory = load_module("memory")
+
+        encoder = object()
+        emotion_client, memory_client = Mock(), Mock()
+        emotion_client.get_or_create_collection.return_value.count.return_value = 1
+        with (
+            patch.object(emotion, "load_embedding_model", return_value=encoder) as load,
+            patch.object(memory, "load_embedding_model", side_effect=AssertionError("Duplicate model load")),
+            patch.object(emotion.EmotionEngine, "_open_chroma_client", return_value=emotion_client),
+            patch.object(memory.MemoryManager, "_open_chroma_client", return_value=memory_client),
+        ):
+            emotion_engine = emotion.EmotionEngine()
+            memory_manager = memory.MemoryManager(encoder=emotion_engine.encoder)
+        load.assert_called_once()
+        self.assertIs(emotion_engine.encoder, encoder)
+        self.assertIs(memory_manager.encoder, encoder)
+        self.assertIsNot(emotion_engine.client, memory_manager.client)
+
+    def test_vision_keeps_streams_visible_and_falls_back_after_loading_failure(self):
+        vision = types.ModuleType("mlx_vlm")
+        pil = types.ModuleType("PIL")
+        pil.Image = Mock()
+        output, errors = io.StringIO(), io.StringIO()
+        model = object()
+        processor = Mock()
+        processor.apply_chat_template.return_value = "assistant"
+
+        def load(path):
+            self.assertEqual(path, "/cached/vision")
+            self.assertIs(sys.stdout, output)
+            self.assertIs(sys.stderr, errors)
+            print("loading warning", file=sys.stderr)
+            return model, processor
+
+        def generate(*args, **kwargs):
+            self.assertIs(sys.stdout, output)
+            self.assertIs(sys.stderr, errors)
+            self.assertFalse(kwargs["verbose"])
+            print("inference warning", file=sys.stderr)
+            return types.SimpleNamespace(text="화면 요약")
+
+        vision.load, vision.generate = load, generate
+        with (
+            patch.dict(sys.modules, {
+                "mss": types.ModuleType("mss"),
+                "pyautogui": types.ModuleType("pyautogui"),
+                "PIL": pil,
+                "mlx_vlm": vision,
+            }),
+            patch.object(sys, "stdout", output),
+            patch.object(sys, "stderr", errors),
+        ):
+            perception = load_module("perception")
+            with patch.object(perception, "resolve_visual_model_path", return_value="/cached/vision") as resolve:
+                eye = perception.VisualObserver(enabled=False)
+                self.assertEqual(eye.generate_summary(["unused.jpg"]), "")
+                resolve.assert_not_called()
+                eye.enable()
+                self.assertEqual(eye.generate_summary(["unused.jpg"]), "화면 요약")
+                resolve.assert_called_once()
+                with (
+                    patch.object(vision, "load", side_effect=ImportError("MLX unavailable")),
+                    patch.object(perception.VisualObserver, "_get_screen_text", return_value=["화면 글자"]),
+                ):
+                    fallback = perception.VisualObserver()
+                    self.assertIn("[OCR fallback]", fallback.generate_summary(["unused.jpg"]))
+                self.assertFalse(fallback.available)
+        self.assertIn("loading warning", errors.getvalue())
+        self.assertIn("inference warning", errors.getvalue())
+        self.assertIn("MLX unavailable", output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

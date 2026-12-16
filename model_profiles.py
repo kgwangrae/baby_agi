@@ -1,0 +1,192 @@
+"""로컬 Ollama의 설치 목록과 화면 관찰 여부로 같은 계열의 추론 모델을 고릅니다."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import platform
+import subprocess
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+CHAT_URL = "http://localhost:11434/api/chat"
+MODELS = {size: f"qwen2.5:{size}b-instruct-q4_K_M" for size in (7, 14, 32)}
+
+
+@dataclass(frozen=True)
+class Profile:
+    device: str
+    screen_on: int
+    screen_off: int
+
+    def target(self, eyes: bool) -> int:
+        return self.screen_on if eyes else self.screen_off
+
+
+def _read(*args: str) -> str:
+    return subprocess.check_output(
+        args, text=True, stderr=subprocess.DEVNULL, timeout=3,
+    ).strip()
+
+
+# (최소 용량, 화면 켬, 화면 끔). 같은 장비라도 다른 앱·문맥 길이에 따라 여유는 달라진다.
+APPLE_GB = ((48, 32, 32), (36, 14, 32), (32, 14, 14), (24, 7, 14))
+# 드라이버 예약분 때문에 12GB 카드도 12288MiB보다 작게 보고된다.
+NVIDIA_GB = ((40, 32, 32), (31, 14, 32), (19, 14, 14), (11, 7, 14))
+
+
+def _profile(device: str, gb: float, tiers: tuple[tuple[int, int, int], ...]) -> Profile:
+    for minimum, on, off in tiers:
+        if gb >= minimum:
+            return Profile(device, on, off)
+    return Profile(device, 7, 7)
+
+
+def detect() -> Profile:
+    # 통합 메모리는 운영체제도 쓰며, 외장 GPU 메모리는 여러 장을 합산하지 않는다.
+    try:
+        if platform.system() == "Darwin":
+            chip = _read("sysctl", "-n", "machdep.cpu.brand_string")
+            if chip.startswith("Apple "):
+                gb = int(_read("sysctl", "-n", "hw.memsize")) // (1024 ** 3)
+                return _profile(f"{chip} · 통합 메모리 {gb}GB", gb, APPLE_GB)
+        else:
+            visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip()
+            rows = _read("nvidia-smi", "--query-gpu=index,name,memory.total,uuid", "--format=csv,noheader,nounits")
+            for row in rows.splitlines():
+                index, name, size, uuid = (part.strip() for part in row.split(","))
+                if visible != index and not (visible.startswith("GPU-") and uuid.startswith(visible)):
+                    continue
+                gb = int(size) / 1024
+                return _profile(f"{name} · VRAM {gb:.0f}GB", gb, NVIDIA_GB)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return Profile("장비 미확인", 7, 7)
+
+
+def local_server(chat_url: str) -> str | None:
+    # 별도 서버의 장비·설치 목록·모델 수명은 이 컴퓨터에서 관리하지 않는다.
+    url = urlsplit(chat_url)
+    if (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+            and url.path == "/api/chat" and not (url.username or url.password or url.query or url.fragment)):
+        return f"http://{url.netloc}"
+    return None
+
+
+def short_name(name: str) -> str:
+    for size, tag in MODELS.items():
+        if tag.lower() == name.lower():
+            return f"Qwen {size}B"
+    return name
+
+
+def installed_models(server: str) -> set[str]:
+    with urllib.request.urlopen(server + "/api/tags", timeout=3) as response:
+        entries = json.load(response)["models"]
+    if not isinstance(entries, list):
+        raise ValueError("모델 목록의 형식이 올바르지 않습니다.")
+    return {str(item.get("name") or item.get("model")).lower() for item in entries if isinstance(item, dict)}
+
+
+def select(profile: Profile, eyes: bool, server: str) -> tuple[str, str, str]:
+    """요청할 모델명, 대화 화면 표시, 장비와 전환 안내를 반환한다."""
+    limit = profile.target(eyes)
+    preferred = MODELS[limit]
+    try:
+        installed = installed_models(server)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
+        return MODELS[7], "7B · 설치 확인 실패", f"{profile.device} · Ollama 설치 목록 확인 실패({error})"
+
+    def available(target: int) -> int | None:
+        return max((size for size, tag in MODELS.items() if size <= target and tag.lower() in installed), default=None)
+
+    size = available(limit)
+    other_limit = profile.target(not eyes)
+    other = available(other_limit)
+    note = profile.device
+    if other_limit != limit:
+        action = "끄면" if eyes else "켜면"
+        next_size = f"{other}B" if other else "사용 가능한 모델 없음"
+        note += f"\n화면 관찰을 {action} {next_size}"
+    if size is None:
+        label = f"{limit}B 설치 필요"
+    elif size < limit:
+        label = f"{size}B · 기본 {limit}B 미설치"
+    else:
+        label = short_name(preferred)
+    missing = [f"{n}B" for n in dict.fromkeys((limit, other_limit)) if MODELS[n].lower() not in installed]
+    if missing:
+        if size == limit:
+            label += f" · {other_limit}B 미설치"
+        note += f"\n{'·'.join(missing)} 설치 필요"
+    return MODELS[size or limit], label, note
+
+
+def release(server: str, name: str) -> None:
+    data = json.dumps({"model": name, "keep_alive": 0, "stream": False}).encode()
+    request = urllib.request.Request(server + "/api/generate", data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        response.read()
+
+
+def preparation_targets() -> tuple[str, list[str], str]:
+    server = local_server(os.getenv("AGI_OLLAMA_CHAT_URL", CHAT_URL))
+    if not server:
+        raise ValueError("별도 추론 서버의 모델은 해당 서버에서 준비하세요.")
+    fixed = os.getenv("AGI_OLLAMA_MODEL")
+    if fixed:
+        return server, [fixed], f"추론 모델 고정 · {fixed}"
+    profile = detect()
+    names = [MODELS[size] for size in dict.fromkeys((profile.screen_on, profile.screen_off))]
+    return server, names, f"{profile.device} · 화면 켬 {profile.screen_on}B · 끔 {profile.screen_off}B"
+
+
+def missing_models() -> tuple[str, list[str]]:
+    server, names, _ = preparation_targets()
+    try:
+        installed = installed_models(server)
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
+        raise ValueError("설치 목록을 읽지 못했습니다. Ollama를 실행한 뒤 다시 확인하세요.") from error
+    def installed_name(name: str) -> str:
+        return (name if ":" in name.rsplit("/", 1)[-1] else name + ":latest").lower()
+
+    return server, [name for name in names if installed_name(name) not in installed]
+
+
+def pull_model(server: str, name: str, report: Callable[[str], None], stopped: Callable[[], bool]) -> None:
+    """Ollama가 설치 성공을 알릴 때까지 진행 상황을 읽는다."""
+    data = json.dumps({"model": name, "stream": True}).encode()
+    request = urllib.request.Request(server + "/api/pull", data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        for line in response:
+            if stopped():
+                return
+            event = json.loads(line)
+            if event.get("error"):
+                raise ValueError(str(event["error"]))
+            status = event.get("status")
+            if status == "success":
+                return
+            total = event.get("total") or 0
+            if total > 0:
+                report(f"{short_name(name)} · 파일 다운로드 {event.get('completed', 0) / total:.0%}")
+            elif status == "verifying sha256 digest":
+                report(f"{short_name(name)} · 파일 확인 중")
+    raise ValueError("설치 완료 응답을 받기 전에 연결이 끊겼습니다.")
+
+
+def prepare() -> None:
+    """터미널에서는 Ollama의 다운로드 진행 표시를 그대로 사용한다."""
+    try:
+        server, names, description = preparation_targets()
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    print(description, flush=True)
+    for name in names:
+        try:
+            subprocess.run(["ollama", "pull", name], env={**os.environ, "OLLAMA_HOST": server}, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise SystemExit(f"Ollama에서 {name}을 준비하지 못했습니다. {error}") from error

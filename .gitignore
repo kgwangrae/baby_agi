@@ -37,7 +37,9 @@ emotion_db/
 facts.json
 facts.json.tmp
 backup_memory_*.zip
+baby-state_*.zip
 debug_dumps
+activity_logs/
 diary/
 chat_log_*.txt
 ai_eye_current_view.jpg
@@ -45,3 +47,5 @@ runtime_state.json
 runtime_state.tmp
 recent_context.json
 recent_context.tmp
+.baby.lock
+.baby-state-change/
