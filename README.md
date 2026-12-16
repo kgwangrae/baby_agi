@@ -175,15 +175,29 @@ The underlying claim is simple: language itself can be treated as a human-facing
 - With Ollama running, open **상태 → 추론 모델 준비** to see which reasoning models this device needs, then select **다운로드** to install them. After installation, Baby picks a model for the current settings before the next task. Check the model name beside the chat heading.
   - If you run `python prepare_models.py reasoning` in a terminal while automatic selection is active, select **상태 → 설치 확인 후 적용** or enter `/모델 확인`.
   - Turning off observation releases the vision model. Other clients sharing Ollama may have to reload a reasoning model after Baby switches sizes.
+- **To compare other models**, open **상태 → 추론 모델 선택**, choose a model for screen observation **켤 때** (on) and **끌 때** (off) separately, and select **적용**. Baby switches after the current task, and the choice carries over to the next run. Applying the **기본** entry returns that state to the automatic selection in the table above.
+  - Each entry shows its download size and whether it is installed. For a recommended model that is not installed, select **다운로드 후 적용**, confirm the model and size, and Baby downloads it. Download default models from **추론 모델 준비**.
+  - On NVIDIA cards and Apple Silicon Macs, the list also offers candidates to compare against the default Qwen2.5. The list is the same regardless of memory size, and the model that the table above assigns to this device is marked **기본** (default). If the default model is not in the list, it appears separately at the top. Compare Korean tone and JSON output yourself with the same questions, and check each model's license before downloading.
+
+    | Device | Observation on (download size) | Observation off (download size) |
+    |---|---|---|
+    | NVIDIA | Qwen2.5 7B (4.7 GB) · EXAONE 3.5 7.8B (4.8 GB) · Gemma 4 E4B (6.6 GB) | Qwen2.5 14B (9.0 GB) · Gemma 4 26B-A4B (18.0 GB) · Qwen3 30B-A3B (18.6 GB) |
+    | Mac | Qwen2.5 7B · EXAONE 3.5 7.8B · Gemma 4 E4B · Qwen2.5 32B (19.9 GB) | Qwen2.5 14B · Gemma 4 12B (8.0 GB) · Qwen3 14B (9.3 GB) · Qwen2.5 32B |
+
+    - The NVIDIA list was chosen for an RTX 5070 with 12 GB, and the Mac list for a MacBook Pro with 24 GB. On devices with less memory, these models may run slowly or fail to load.
+    - On NVIDIA, the two extra candidates for observation off are MoE models. The part that does not fit in VRAM runs from system RAM, so they can only be chosen for **끌 때** and are never loaded alongside the vision model. If replies are slow, check the wait limits under **실험 → 모델 입력과 대기** and `model_runtime` in the activity log.
+    - On a Mac, Qwen2.5 32B is recommended for 36 GB of unified memory or more.
+  - For models that emit a separate thinking trace, Baby turns that feature off so the answer is not cut off by the token limit.
+  - If you remove a chosen model from Ollama, Baby falls back to the default model and shows **선택한 모델 없음** beside the chat heading. Download it again or choose another model.
 
 <details>
 <summary>Try a GGUF model you downloaded</summary>
 
-1. Open **상태 → GGUF 모델**. Pick an installed model or select **새 GGUF 파일 등록** to import one.
+1. Open **상태 → 추론 모델 선택** and choose whether the model applies when screen observation is on (**켤 때**) or off (**끌 때**). Pick an already imported model under **그 밖에 설치된 모델**, or choose **새 GGUF 파일 등록…** and select **GGUF 파일 등록…** to import one.
 2. Choose a `.gguf` chat model that can respond in JSON. For a split model, select **all shards of one quantization** with their original filenames. For example, select all five `q4_k_m` files for [Qwen2.5 32B Instruct](https://huggingface.co/Qwen/Qwen2.5-32B-Instruct-GGUF/tree/main). This requires [Ollama with split GGUF support](https://github.com/ollama/ollama/blob/main/docs/import.mdx).
 3. Check the name and temporary disk space required, then select **등록 후 적용**. Keep the tab open until the import finishes.
 
-**The selection lasts for this run.** Turning on screen observation keeps the same model. If memory is tight, choose **기본 설정으로 돌아가기** to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a GGUF it used, it asks Ollama to unload it on exit.
+**An imported model is used only in the screen observation state you chose, and the choice carries over to the next run.** If memory is tight, apply the **기본** entry to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a GGUF it used, it asks Ollama to unload it on exit.
 
 </details>
 

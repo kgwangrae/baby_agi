@@ -75,10 +75,21 @@
         <div id="noState">
           <p>Baby를 시작하면 여기에 수면 상태와 피로, 각성 정도가 표시돼요. 화면 관찰은 대화 중에도 켜고 끌 수 있어요.</p>
         </div>
+        <fieldset id="modelPanel" hidden>
+          <legend>추론 모델 선택</legend>
+          <label class="select">화면 관찰<select id="modelSlot">
+            <option value="on">켤 때</option><option value="off">끌 때</option>
+          </select></label>
+          <label class="select">모델<select id="modelChoice" aria-describedby="modelHint"></select></label>
+          <p id="modelHint" role="status"></p>
+          <div class="modelActions">
+            <button id="applyModel">적용</button>
+            <button id="reloadModels" class="link">목록 다시 확인</button>
+          </div>
+        </fieldset>
         <p id="modelInfo" tabindex="-1" hidden></p>
         <div class="modelActions">
           <button id="prepareModel" hidden>추론 모델 준비</button>
-          <button id="gguf" hidden>GGUF 모델</button>
           <button id="refreshModel" class="link" hidden>설치 확인 후 적용</button>
         </div>
         <p id="modelInstallNote" role="status" hidden></p>
@@ -162,17 +173,15 @@
     </aside>
   </main>
   <dialog id="modelDialog" aria-labelledby="modelTitle">
-    <h2 id="modelTitle">추론 모델 직접 선택</h2>
+    <h2 id="modelTitle">새 GGUF 파일 등록</h2>
     <form id="modelForm">
-      <label for="modelPick">로컬 Ollama 모델</label>
-      <select id="modelPick"></select>
       <div id="modelImport">
         <label for="modelFiles">대화용 GGUF 파일</label>
-        <input id="modelFiles" type="file" accept=".gguf" multiple aria-describedby="fileHelp fileSize">
+        <input id="modelFiles" type="file" accept=".gguf" multiple required aria-describedby="fileHelp fileSize">
         <small id="fileHelp">JSON으로 답할 수 있는 모델을 고르세요.<br>분할본은 <strong>한 종류의 모든 조각</strong>을 원래 이름 그대로 선택하세요. 예를 들어 Qwen2.5 32B Instruct의 q4_k_m은 5개예요.</small>
         <p id="fileSize"></p>
         <label for="modelAlias">등록 이름</label>
-        <div class="alias">baby-<input id="modelAlias" placeholder="qwen25-32b" pattern="[a-z0-9][a-z0-9._\-]{0,62}" maxlength="63" autocomplete="off" aria-describedby="aliasHelp">:latest</div>
+        <div class="alias">baby-<input id="modelAlias" placeholder="qwen25-32b" pattern="[a-z0-9][a-z0-9._\-]{0,62}" maxlength="63" autocomplete="off" required aria-describedby="aliasHelp">:latest</div>
         <small id="aliasHelp">영문 소문자나 숫자로 시작하고 마침표, 밑줄, 붙임표도 쓸 수 있어요.</small>
       </div>
       <p id="modelPolicy"></p>

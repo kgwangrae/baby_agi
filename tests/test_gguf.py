@@ -1,15 +1,19 @@
 """실제 가중치 없이 로컬 Ollama와 주고받는 파일·등록 요청을 확인한다."""
 
+from contextlib import chdir
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
+from tempfile import TemporaryDirectory
 import threading
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
+import model_profiles
 from web import gguf
 from web.session import Session
 
@@ -21,12 +25,14 @@ def body(parts):
 
 class ImportTests(unittest.TestCase):
     def setUp(self):
+        # 실행 폴더에 저장된 모델 선택이 시험에 섞이지 않게 빈 폴더에서 시작한다.
+        self.enterContext(chdir(self.enterContext(TemporaryDirectory())))
         self.session = Session()
         self.files = {f"qwen-0000{i}-of-00002.gguf": b"GGUF" + bytes([i]) * 42 for i in (1, 2)}
 
     def send(self, parts):
         data = body(parts)
-        self.session.use_gguf(stream=BytesIO(data), length=len(data))
+        self.session.choose_model("off", stream=BytesIO(data), length=len(data))
 
     def test_split_upload_reuses_blobs_checks_registration_and_keeps_existing_tags(self):
         digests = {key: "sha256:" + sha256(part).hexdigest() for key, part in self.files.items()}
@@ -70,29 +76,75 @@ class ImportTests(unittest.TestCase):
         with patch.dict(os.environ, AGI_OLLAMA_CHAT_URL=url), patch.object(gguf, "CHUNK", 16):
             self.send(self.files)
             name = "baby-qwen-test:latest"
-            self.assertEqual(self.session.requested_model(), name)
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": name})
             self.assertEqual(uploads, [("/api/blobs/" + new, list(self.files.values())[1])])
             self.assertEqual(creates, [{"model": name, "files": digests, "stream": False}])
             with self.assertRaisesRegex(ValueError, "이미"):
                 self.send(self.files)
             self.assertEqual(len(creates), 1)
-            self.assertEqual(self.session.requested_model(), name)
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": name})
 
     def test_selection_requires_local_completion_and_keeps_the_latest_request(self):
         tag = "qwen:latest"
         with patch.dict(os.environ, AGI_OLLAMA_CHAT_URL="http://localhost:11434/api/chat"), \
+                patch.object(model_profiles, "detect", return_value=model_profiles.Profile("Mac", 7, 14)), \
                 patch.object(gguf, "models", return_value={tag: True}), patch.object(gguf, "request") as show:
             for info in ({"capabilities": ["embedding"]}, {"capabilities": ["completion"], "remote_host": "cloud"}):
                 show.return_value = info
                 with self.assertRaises(ValueError):
-                    self.session.use_gguf(tag)
+                    self.session.choose_model("on", tag)
                 self.assertIsNone(self.session.requested_model())
+                self.assertEqual(self.session.install_note, "")
             show.return_value = {"capabilities": ["completion"]}
-            self.session.use_gguf(tag)
-            self.session.report("model_done", "")
-            self.assertEqual(self.session.requested_model(), tag)
-            self.session.report("model_done", tag)
+            # 설치 목록과 표기가 달라도 목록에 있는 이름으로 요청한다.
+            self.session.choose_model("on", tag.upper())
+            self.session.report("model_done", {"on": "", "off": ""})
+            self.assertEqual(self.session.requested_model(), {"on": tag, "off": ""})
+            self.session.report("model_done", {"on": tag, "off": ""})
             self.assertIsNone(self.session.requested_model())
+            self.session.choose_model("on")
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": ""})
+
+    def test_recommended_model_is_downloaded_only_on_request_and_applied_after_install(self):
+        pc = model_profiles.Profile("RTX 5070", 7, 14, "nvidia")
+        exaone = model_profiles.CHOICES["nvidia"]["on"][1].tag
+        moe = model_profiles.CHOICES["nvidia"]["off"][1].tag
+        listed = {}
+        failures = [OSError("디스크 공간 부족")]
+
+        def pull(server, name, report, stopped):
+            if failures:
+                raise failures.pop()
+            listed[name] = True
+
+        def settle():
+            for _ in range(500):
+                if not self.session.installing:
+                    return
+                time.sleep(0.01)
+            self.fail("설치가 끝나지 않았습니다.")
+
+        with patch.dict(os.environ, AGI_OLLAMA_CHAT_URL="http://localhost:11434/api/chat", AGI_OLLAMA_MODEL=""), \
+                patch.object(model_profiles, "detect", return_value=pc), \
+                patch.object(gguf, "models", side_effect=lambda server: dict(listed)), \
+                patch.object(gguf, "request", return_value={"capabilities": ["completion"]}), \
+                patch.object(model_profiles, "pull_model", side_effect=pull) as download:
+            for slot, name, message in (("both", exaone, "켤 때와 끌 때"), ("on", moe, "끌 때"),
+                                        ("on", exaone, "다운로드"), ("on", "other:latest", "목록")):
+                with self.subTest(slot=slot, name=name), self.assertRaisesRegex(ValueError, message):
+                    self.session.choose_model(slot, name)
+                self.assertFalse(self.session.installing)
+            download.assert_not_called()
+            self.session.choose_model("on", exaone, download=True)
+            settle()
+            # 받지 못한 모델로는 바꾸지 않는다.
+            self.assertIn("디스크 공간 부족", self.session.install_note)
+            self.assertIsNone(self.session.requested_model())
+            self.session.choose_model("on", exaone, download=True)
+            settle()
+            download.assert_called_with("http://localhost:11434", exaone, ANY, ANY)
+            self.assertIn("설치 완료 · EXAONE 3.5 7.8B", self.session.install_note)
+            self.assertEqual(self.session.requested_model(), {"on": exaone, "off": ""})
 
     def test_temporary_space_is_checked_per_shard_before_writing(self):
         with patch.dict(os.environ, AGI_OLLAMA_CHAT_URL="http://localhost:11434/api/chat"), \

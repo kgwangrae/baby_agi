@@ -13,12 +13,19 @@ from playwright.sync_api import expect, sync_playwright
 
 from app import LocalServer
 from experiment import controls
+import model_profiles
 from web.session import Session
 
 
 class LocalWindow(unittest.TestCase):
     def setUp(self):
         self.enterContext(chdir(self.enterContext(TemporaryDirectory(prefix="Baby 화면 "))))
+        # 이 컴퓨터의 GPU·Ollama와 무관하게 같은 장비와 설치 목록으로 확인한다.
+        self.enterContext(patch.dict(os.environ, AGI_OLLAMA_CHAT_URL=model_profiles.CHAT_URL, AGI_OLLAMA_MODEL=""))
+        self.enterContext(patch("model_profiles.detect", return_value=model_profiles.Profile(
+            "RTX 5070 · VRAM 12GB", 7, 14, "nvidia")))
+        self.tags = [model_profiles.MODELS[7], model_profiles.MODELS[14]]
+        self.enterContext(patch("web.gguf.request", side_effect=self.ollama))
         self.session = Session()
         server = self.enterContext(LocalServer(self.session))
         worker = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
@@ -33,6 +40,11 @@ class LocalWindow(unittest.TestCase):
         self.page = context.new_page()
         self.page.set_default_timeout(5000)
         self.page.goto(f"http://{server.host}/#{server.key}")
+
+    def ollama(self, server, method, path, body=None, **kwargs):
+        if path == "/api/tags":
+            return {"models": [{"name": name, "details": {"format": "gguf"}} for name in self.tags]}
+        return {"capabilities": ["completion"]}
 
 
 class StorageScreenTests(LocalWindow):
@@ -65,30 +77,31 @@ class StorageScreenTests(LocalWindow):
         self.assertEqual(self.session.recent_selection.omitted, (2,))
         self.assertEqual(json.loads(source.read_bytes()), turns[::-1])
 
-    def test_local_gguf_picker_registers_all_parts_and_restores_the_default(self):
+    def test_gguf_registration_applies_to_the_shown_screen_state_and_the_default_can_return(self):
         page = self.page
         page.click("#inspect")
         requests = []
-        tags = []
         resume = threading.Event()
 
         def respond(server, method, path, body=None, **kwargs):
-            if path == "/api/tags":
-                return {"models": tags}
             if path == "/api/create":
                 if not resume.wait(10):
                     raise TimeoutError("등록 창을 닫기 전에 대기 시간이 지났습니다.")
                 requests.append(body)
-                tags.append({"name": body["model"], "details": {"format": "gguf"}})
+                self.tags.append(body["model"])
                 return {"status": "success"}
-            if path == "/api/show":
-                return {"capabilities": ["completion"]}
-            return True
+            return True if path.startswith("/api/blobs/") else self.ollama(server, method, path, body)
 
         parts = [dict(name=f"qwen-0000{i}-of-00002.gguf", mimeType="application/octet-stream",
                       buffer=b"GGUF" + bytes([i]) * 48) for i in (2, 1)]
+        choice = page.locator("#modelChoice")
         with patch("web.gguf.request", side_effect=respond):
-            page.click("#gguf")
+            # 시작 전에는 ‘시작할 때 화면 관찰 켜기’를 따른다. 꺼 둔 상태이므로 끌 때 쓸 모델을 고른다.
+            expect(page.locator("#modelSlot")).to_have_value("off")
+            page.select_option("#modelChoice", "+")
+            expect(page.locator("#applyModel")).to_have_text("GGUF 파일 등록…")
+            page.click("#applyModel")
+            expect(page.locator("#modelPolicy")).to_contain_text("끌 때")
             page.set_input_files("#modelFiles", parts[:1])
             page.click("#useModel")
             expect(page.locator("#modelError")).to_contain_text("분할 파일")
@@ -100,29 +113,33 @@ class StorageScreenTests(LocalWindow):
                 page.click("#useModel")
                 expect(page.locator("#modelProgress")).to_contain_text("모델 등록 중")
                 page.click("#closeModel")
-                expect(page.locator("#gguf")).to_be_disabled()
+                expect(page.locator("#applyModel")).to_be_disabled()
                 page.click("#quit")
                 expect(page.locator("#detail")).to_contain_text("GGUF 등록이 중단")
                 page.click("#back")
             finally:
                 resume.set()
-            expect(page.locator("#modelInstallNote")).to_contain_text("baby-qwen:latest")
+            expect(page.locator("#modelInstallNote")).to_contain_text("시작할 때 적용 · 켤 때 기본 모델 · 끌 때 baby-qwen:latest")
             self.assertEqual(set(requests[0]["files"]), {part["name"] for part in parts})
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": "baby-qwen:latest"})
             page.reload()
-            if not page.locator("#gguf").is_visible():
+            if not choice.is_visible():
                 page.click("#inspect")
-            page.click("#gguf")
-            expect(page.locator("#modelPick")).to_have_value("baby-qwen:latest")
-            page.select_option("#modelPick", "+")
+            expect(choice).to_have_value("baby-qwen:latest")
+            page.select_option("#modelChoice", "+")
+            page.click("#applyModel")
             page.set_input_files("#modelFiles", parts)
             page.click("#useModel")
             expect(page.locator("#modelError")).to_contain_text("이미 있어요")
             self.assertEqual(page.locator("#modelFiles").evaluate("e => e.files.length"), 2)
             self.assertEqual(len(requests), 1)
-            page.select_option("#modelPick", "")
-            page.click("#useModel")
-            expect(page.locator("#modelInstallNote")).to_contain_text("기본 모델 설정")
-            self.assertEqual(self.session.requested_model(), "")
+            # 등록하지 않고 닫으면 요청해 둔 모델을 다시 보여 준다.
+            page.click("#closeModel")
+            expect(choice).to_have_value("baby-qwen:latest")
+            page.select_option("#modelChoice", "")
+            page.click("#applyModel")
+            expect(page.locator("#modelInstallNote")).to_contain_text("끌 때 기본 모델")
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": ""})
 
     def test_cleanup_invalidates_the_other_tabs_preview_even_on_partial_failure(self):
         preview = {"rows": [{"label": "hot", "id": "a", "document": "기록 漢"}], "revision": "first"}
@@ -196,6 +213,7 @@ class StorageScreenTests(LocalWindow):
         self.assertEqual(json.loads(Path("facts.json").read_text(encoding="utf-8")), {"호칭": "엄마"})
         page.click("#inspect")
         page.click("#start")
+        self.assertTrue(self.session.start_requested.wait(5), "앱이 시작 요청을 받지 못했습니다.")
         for valence in (0.25, -0.5):
             self.session.report("state", dict(body_state={"asleep": False, "sleep_source": ""}, eyes_enabled=False,
                                               mood=0.2, valence=valence))
@@ -279,7 +297,7 @@ class BrowserAppTests(LocalWindow):
                 raise OSError(failures.pop())
             installed.append(name)
 
-        with patch("model_profiles.missing_models", side_effect=lambda: ("http://localhost", [
+        with patch("model_profiles.missing_models", side_effect=lambda slots: ("http://localhost", [
             name for name in expected if name not in installed
         ])), patch("model_profiles.pull_model", side_effect=pull) as download:
             page.click("#prepareModel")
@@ -292,12 +310,115 @@ class BrowserAppTests(LocalWindow):
                 expect(page.locator("#modelInstallNote")).to_contain_text(status)
             expect(page.locator("#modelInstallNote")).to_contain_text("다음 작업 전에 적용")
             expect(page.locator("#prepareModel")).to_be_disabled()
-            self.assertEqual(self.session.requested_model(), "")
-            self.session.report("model_done", "")
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": ""})
+            self.session.report("model_done", {"on": "", "off": ""})
             page.click("#prepareModel")
             expect(page.locator("#detail")).to_contain_text("모두 설치")
             self.assertEqual(download.call_count, 2)
             self.assertEqual(installed, expected)
+
+    def test_models_are_chosen_per_screen_state_with_install_status_and_confirmed_download(self):
+        page = self.page
+        exaone = model_profiles.CHOICES["nvidia"]["on"][1].tag
+        moe = model_profiles.CHOICES["nvidia"]["off"][1].tag
+        small = model_profiles.MODELS[7]
+        body = dict(asleep=False, sleep_source="")
+        self.session.report("state", dict(body_state=body, eyes_enabled=True, model_info="Qwen2.5 7B",
+                                          model_label="Qwen2.5 7B"))
+        page.click("#inspect")
+        page.click('[data-view="status"]')
+        choice, apply = page.locator("#modelChoice"), page.locator("#applyModel")
+        expect(page.locator("#modelSlot")).to_have_value("on")
+        expect(choice.locator("option").first).to_have_text("Qwen2.5 7B · 기본 · 4.7GB · 설치됨")
+        blocked = choice.locator(f'option[value="{moe}"]')
+        expect(blocked).to_have_text("Gemma 4 26B-A4B (MoE) · 18.0GB · 화면 관찰을 끄고 사용")
+        expect(blocked).to_be_disabled()
+        expect(apply).to_be_disabled()
+        downloads = []
+
+        def pull(server, name, report, stopped):
+            downloads.append(name)
+            self.tags.append(name)
+
+        with patch("model_profiles.pull_model", side_effect=pull):
+            # 키보드로 골라도 고르는 것만으로는 받지 않고, 받기 전에 대상과 용량을 확인한다.
+            choice.focus()
+            page.keyboard.press("ArrowDown")
+            expect(choice).to_have_value(exaone)
+            expect(apply).to_have_text("다운로드 후 적용 (4.8GB)")
+            page.click("#applyModel")
+            expect(page.locator("#detail")).to_contain_text("EXAONE 3.5 7.8B · 4.8GB")
+            expect(page.locator("#detail")).to_contain_text("켤 때")
+            page.press("#dialog", "Escape")
+            # 상태 갱신이 이어져도 아직 적용하지 않은 선택은 남는다.
+            page.wait_for_timeout(1300)
+            expect(choice).to_have_value(exaone)
+            self.assertFalse(downloads)
+            page.click("#applyModel")
+            page.click("#confirm")
+            note = page.locator("#modelInstallNote")
+            expect(note).to_contain_text("설치 완료 · EXAONE 3.5 7.8B")
+            expect(note).to_contain_text("다음 작업 전에 적용 · 켤 때 EXAONE 3.5 7.8B · 끌 때 기본 모델")
+        self.assertEqual(downloads, [exaone])
+        self.assertEqual(self.session.requested_model(), {"on": exaone, "off": ""})
+        expect(apply).to_be_disabled()
+        self.session.report("model_done", {"on": exaone, "off": ""})
+        expect(choice.locator("option:checked")).to_have_text("EXAONE 3.5 7.8B · 4.8GB · 설치됨")
+        expect(apply).to_have_text("적용")
+        expect(apply).to_be_disabled()
+
+        page.select_option("#modelSlot", "off")
+        expect(choice).to_have_value("")
+        expect(choice.locator("option").first).to_have_text("Qwen2.5 14B · 기본 · 9.0GB · 설치됨")
+        expect(choice.locator(f'option[value="{moe}"]')).to_be_enabled()
+        expect(choice.locator('optgroup[label="그 밖에 설치된 모델"] option')).to_have_text(
+            ["EXAONE 3.5 7.8B", "Qwen2.5 7B"])
+        page.select_option("#modelChoice", moe)
+        expect(apply).to_have_text("다운로드 후 적용 (18.0GB)")
+        expect(page.locator("#modelHint")).to_contain_text("RAM")
+        # 좁은 창에서도 긴 항목이 화면 밖으로 넘치지 않는다.
+        box = choice.bounding_box()
+        self.assertLessEqual(box["x"] + box["width"], 390)
+        # 목록을 읽은 뒤 지워진 모델은 그 자리에서 알리고, 다시 확인하면 선택지에서 빠진다.
+        page.select_option("#modelChoice", small)
+        self.tags.remove(small)
+        page.click("#applyModel")
+        expect(page.locator("#modelHint")).to_contain_text("목록을 다시 확인")
+        self.assertIsNone(self.session.requested_model())
+        page.click("#reloadModels")
+        expect(choice.locator(f'option[value="{small}"]')).to_have_count(0)
+        expect(choice).to_have_value("")
+        expect(page.locator("#modelHint")).to_be_hidden()
+
+    def test_mac_list_explains_the_large_model_and_shows_a_carried_choice_as_the_default(self):
+        page = self.page
+        small, large = model_profiles.MODELS[7], model_profiles.MODELS[32]
+        self.session.report("state", dict(body_state=dict(asleep=False, sleep_source=""), eyes_enabled=True,
+                                          model_info="Qwen2.5 7B", model_label="Qwen2.5 7B"))
+        page.click("#inspect")
+        page.click('[data-view="status"]')
+        choice, hint = page.locator("#modelChoice"), page.locator("#modelHint")
+        listed = choice.locator('optgroup[label="추천 모델"] option')
+        expect(listed).to_have_count(5)
+        # 다른 장비에서 가져온 선택이 이 장비의 기본 모델과 같으면 없는 모델로 보이지 않는다.
+        self.session.profile = model_profiles.Profile("Apple M4 Pro · 통합 메모리 24GB", 7, 14, "apple")
+        self.session.choose_model("on", small)
+        expect(page.locator("#modelInstallNote")).to_contain_text("켤 때 Qwen2.5 7B")
+        self.session.report("model_done", {"on": small, "off": ""})
+        expect(listed).to_have_text([
+            "Qwen2.5 7B · 기본 · 4.7GB · 설치됨", "EXAONE 3.5 7.8B · 4.8GB · 미설치",
+            "Gemma 4 E4B · 6.6GB · 미설치", "Qwen2.5 32B · 19.9GB · 미설치"])
+        expect(choice).to_have_value("")
+        expect(choice.locator('option:has-text("설치 목록에 없음")')).to_have_count(0)
+        expect(hint).to_be_hidden()
+        page.select_option("#modelChoice", large)
+        expect(hint).to_have_text("통합 메모리 36GB 이상에서 권장")
+        expect(page.locator("#applyModel")).to_have_text("다운로드 후 적용 (19.9GB)")
+        page.select_option("#modelSlot", "off")
+        expect(listed).to_have_text([
+            "Qwen2.5 14B · 기본 · 9.0GB · 설치됨", "Gemma 4 12B · 8.0GB · 미설치",
+            "Qwen3 14B · 9.3GB · 미설치", "Qwen2.5 32B · 19.9GB · 미설치"])
+        expect(hint).to_be_hidden()
 
     def test_download_matches_the_saved_file_and_recovers_after_failure(self):
         page = self.page
@@ -472,12 +593,14 @@ class BrowserAppTests(LocalWindow):
         badge.press("Enter")
         expect(self.page.locator("#modelInfo")).to_be_focused()
         expect(self.page.locator("#modelInfo")).to_have_text("추론 모델 · Qwen 7B")
+        expect(self.page.locator("#modelSlot")).to_have_value("on")
         self.page.click("#refreshModel")
         expect(self.page.locator("#queued")).to_contain_text("설치 모델 확인")
         self.assertEqual(self.session.get_and_clear(), "/모델 확인")
         self.session.report("state", dict(body_state=body, eyes_enabled=False,
                                           model_info="Qwen 14B", model_label="Qwen 14B"))
         expect(self.page.locator("#modelInfo")).to_have_text("추론 모델 · Qwen 14B")
+        expect(self.page.locator("#modelSlot")).to_have_value("off")
         self.page.reload()
         expect(badge).to_have_text("Qwen 14B")
         if not self.page.locator("#modelInfo").is_visible():

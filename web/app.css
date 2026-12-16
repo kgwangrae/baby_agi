@@ -40,6 +40,12 @@ p {font-size: .94rem; margin: 10px 0 16px; white-space: pre-wrap; overflow-wrap:
 .modelActions {display: flex; align-items: center; flex-wrap: wrap; gap: 8px}
 #modelBadge {max-width: 75%; overflow-wrap: anywhere; white-space: normal; text-align: right}
 #modelInfo {white-space: pre-line; font-size: .88rem; overflow-wrap: anywhere; margin-bottom: 0}
+#modelPanel {border: 1px solid var(--line); border-radius: 14px; padding: 4px 14px 14px; margin: 14px 0 8px; min-width: 0}
+#modelPanel legend {font-size: .95rem; font-weight: 650; padding: 0 6px}
+#modelPanel .select {margin: 10px 0; font-size: .9rem; white-space: nowrap}
+#modelPanel select {min-width: 0; text-overflow: ellipsis}
+#modelHint {font-size: .86rem; margin: 6px 0 10px; word-break: keep-all}
+#modelHint:empty {display: none}
 .chatHead {padding: 22px 28px 12px; min-height: 76px}
 #intro {margin: auto 0; padding: 18px 20px 12%; overflow: auto; text-align: center}
 #intro img {width: clamp(108px, 21vh, 196px); height: auto}

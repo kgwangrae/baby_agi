@@ -74,8 +74,8 @@ class InputQueue:
     def requested_settings(self) -> dict | None:
         return None
 
-    def requested_model(self) -> str | None:
-        """작업 사이에 적용할 로컬 모델명. 빈 문자열이면 원래 선택 기준으로 돌아간다."""
+    def requested_model(self) -> dict[str, str] | None:
+        """작업 사이에 적용할 화면 관찰 상태별 로컬 모델명. 빈 문자열은 원래 선택 기준이다."""
         return None
 
     def report(self, kind: str, value: object) -> None:

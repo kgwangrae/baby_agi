@@ -65,8 +65,11 @@ def models(server: str) -> dict[str, bool]:
     }
 
 
-def verify_model(server: str, name: str) -> None:
-    if not models(server).get(name):
+def verify_model(server: str, name: str, tags: dict[str, bool] | None = None) -> None:
+    """tags는 방금 읽은 설치 목록이다. 없으면 다시 읽는다."""
+    if tags is None:
+        tags = models(server)
+    if not {tag.lower(): local for tag, local in tags.items()}.get(name.lower()):
         raise ValueError("로컬 GGUF 목록에 없는 모델이에요. 목록을 다시 확인해 주세요.")
     info = request(server, "POST", "/api/show", {"model": name})
     if info.get("remote_model") or info.get("remote_host") or "completion" not in (info.get("capabilities") or []):

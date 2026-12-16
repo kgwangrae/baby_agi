@@ -26,6 +26,8 @@ class Session(InputQueue):
         self.activity = ""
         self.state_version = -1
         self.recent_selection: RecentSelection | None = None
+        self.model_choices = model_profiles.slot_choices(None)
+        self.model_pending = False
         self.reload_saved_state()
         self.trend = deque(maxlen=400)
         self.trend_count = 0
@@ -37,10 +39,9 @@ class Session(InputQueue):
         self.serial = 0
         self.specs = {}
         self.model_plan: tuple[str, list[str]] | None = None
+        self.profile: model_profiles.Profile | None = None
         self.installing = False
         self.install_note = ""
-        self.model_choice = ""
-        self.model_pending = False
         self.settings_request = None
         self.settings_error = ""
         self.turn = 0
@@ -61,6 +62,9 @@ class Session(InputQueue):
             except (OSError, ValueError, RuntimeError) as error:
                 self.problem = str(error)
             self.observe = self.state.get("eyes_enabled") is True
+            # 이번 실행에서 고르고 아직 적용하지 않은 모델은 저장 상태를 다시 읽어도 유지한다.
+            if not self.model_pending:
+                self.model_choices = model_profiles.slot_choices(self.state.get("model_choices"))
             self.state_version += 1
 
     def trend_snapshot(self):
@@ -71,7 +75,8 @@ class Session(InputQueue):
         with self._condition:
             if self.installing or self.phase not in ("ready", "running"):
                 raise ValueError("현재는 설치 목록을 확인할 수 없어요.")
-        plan = model_profiles.missing_models()
+        # 직접 고른 모델이 있는 쪽의 기본 모델은 받지 않는다.
+        plan = model_profiles.missing_models([slot for slot in model_profiles.SLOTS if not self.model_choices[slot]])
         with self._condition:
             if self.installing or self.phase not in ("ready", "running"):
                 raise ValueError("실행 상태가 바뀌었어요. 모델 준비에서 다시 확인하세요.")
@@ -82,22 +87,36 @@ class Session(InputQueue):
         if self.installing or self.phase not in ("ready", "running") or (self.phase == "running" and self.model_pending):
             raise ValueError("모델 준비나 전환이 끝난 뒤 다시 시도하세요.")
 
-    def _schedule_model(self, name: str, note: str) -> None:
-        self.model_choice = name
+    def _schedule_model(self, note: str, slot: str = "", name: str = "") -> None:
+        # slot이 없으면 선택은 그대로 두고 설치 목록만 다시 읽게 한다.
+        if slot:
+            self.model_choices = {**self.model_choices, slot: name}
         self.model_plan = None
         self.install_note = note
         self.model_pending = True
         self._condition.notify_all()
 
-    def requested_model(self) -> str | None:
+    def requested_model(self) -> dict[str, str] | None:
         with self._condition:
-            return self.model_choice if self.model_pending and not self._closed else None
+            return dict(self.model_choices) if self.model_pending and not self._closed else None
+
+    def _device(self) -> model_profiles.Profile:
+        if self.profile is None:
+            self.profile = model_profiles.detect()
+        return self.profile
+
+    def model_catalog(self) -> dict:
+        server = gguf.local_url()
+        return model_profiles.catalog(self._device(), gguf.models(server))
 
     def _progress(self, note: str) -> None:
         with self._condition:
             self.install_note = note
 
-    def use_gguf(self, name: str = "", *, stream=None, length: int = 0) -> None:
+    def choose_model(self, slot: str, name: str = "", *, download: bool = False, stream=None, length: int = 0) -> None:
+        """화면 관찰을 켤 때(on)나 끌 때(off) 쓸 모델을 정한다. 빈 이름은 장비 기준 선택이다."""
+        if slot not in model_profiles.SLOTS:
+            raise ValueError("화면 관찰을 켤 때와 끌 때 중 어느 쪽에 쓸지 골라 주세요.")
         # 목록 조회와 파일 전송 동안에도 다른 탭의 대화·상태 확인은 계속된다.
         server = gguf.local_url()
         with self._condition:
@@ -105,22 +124,38 @@ class Session(InputQueue):
             self.installing = True
             self.model_plan = None
             self.install_note = "모델 확인 중"
+        downloading = False
         try:
             if stream is not None:
                 name = gguf.register(server, stream, length, self._progress, self.exit_requested.is_set)
             elif name:
-                gguf.verify_model(server, name)
+                tag, recommended = model_profiles.choice_target(self._device(), slot, name)
+                tags = gguf.models(server)
+                listed = {model_profiles.installed_name(item): item for item in tags}
+                found = listed.get(model_profiles.installed_name(tag))
+                if found is None and recommended:
+                    # 받을 수 있는 태그는 추천 목록으로 한정하고, 화면에서 용량을 확인한 요청만 받는다.
+                    if not download:
+                        raise ValueError("설치되지 않은 모델이에요. 목록을 다시 확인한 뒤 다운로드해 주세요.")
+                    threading.Thread(target=self._install_models, args=(server, [tag], slot, tag), daemon=True).start()
+                    downloading = True
+                    return
+                # 설치 목록의 표기를 그대로 요청해야 대소문자가 다른 태그도 같은 모델로 고른다.
+                name = found or name
+                gguf.verify_model(server, name, tags)
             with self._condition:
                 if not self.exit_requested.is_set():
-                    self._schedule_model(name, "")
+                    self._schedule_model("", slot, name)
         except Exception as error:
-            self._progress(f"모델을 바꾸지 못했어요. {error}")
+            # 긴 파일 전송은 창을 닫아도 결과를 볼 수 있게 남긴다. 바로 끝나는 선택은 요청한 화면이 알린다.
+            self._progress(f"모델을 바꾸지 못했어요. {error}" if stream is not None else "")
             raise
         finally:
-            with self._condition:
-                self.installing = False
+            if not downloading:
+                with self._condition:
+                    self.installing = False
 
-    def _install_models(self, server: str, names: list[str]) -> None:
+    def _install_models(self, server: str, names: list[str], slot: str = "", choice: str = "") -> None:
         installed = []
         failure = ""
         try:
@@ -130,15 +165,20 @@ class Session(InputQueue):
                 self._progress(f"{model_profiles.short_name(name)} 다운로드 준비 중")
                 model_profiles.pull_model(server, name, self._progress, self.exit_requested.is_set)
                 installed.append(model_profiles.short_name(name))
+            if choice and not self.exit_requested.is_set():
+                gguf.verify_model(server, choice)
         except Exception as error:
-            failure = f"{model_profiles.short_name(name)} 설치 실패 · {error} · 모델 준비에서 다시 시도하세요."
+            retry = "다시 적용해 보세요." if slot else "모델 준비에서 다시 시도하세요."
+            failure = f"{model_profiles.short_name(name)} 설치 실패 · {error} · {retry}"
         finally:
             with self._condition:
                 self.installing = False
                 self.model_plan = None
                 if not self.exit_requested.is_set():
-                    if installed:
-                        self._schedule_model("", ("설치 완료 · " + ", ".join(installed) + "\n" + failure).strip())
+                    # 고른 모델을 받지 못했다면 선택을 바꾸지 않는다.
+                    if installed and not (slot and failure):
+                        note = ("설치 완료 · " + ", ".join(installed) + "\n" + failure).strip()
+                        self._schedule_model(note, slot, choice)
                     else:
                         self.install_note = failure
 
@@ -156,8 +196,6 @@ class Session(InputQueue):
                 self.close()
             elif action == "prepare_models" and self.phase in ("ready", "running"):
                 self._check_model_change()
-                if self.model_choice:
-                    raise ValueError("GGUF 모델에서 기본 설정으로 돌아간 뒤 다운로드하세요.")
                 if not self.model_plan or not self.model_plan[1] or data.get("names") != self.model_plan[1]:
                     raise ValueError("설치 대상이 바뀌었어요. 모델 준비에서 다시 확인하세요.")
                 self.installing = True
@@ -261,7 +299,7 @@ class Session(InputQueue):
                 self.specs = value
             elif kind == "model_done":
                 # 시작할 때 읽은 선택보다 나중에 다른 탭의 등록이 끝날 수 있다.
-                if self.model_choice == value:
+                if self.model_choices == value:
                     self.model_pending = False
             elif kind == "settings_done":
                 self.settings_error = value
@@ -294,7 +332,7 @@ class Session(InputQueue):
             # 대화와 별개로 상태가 갱신된다. 이미 받은 긴 기억·화면 요약은 다시 보내지 않는다.
             snapshot = dict(
                 phase=self.phase, installing=self.installing, install_note=self.install_note,
-                model_choice=self.model_choice, model_pending=self.model_pending,
+                model_choices=dict(self.model_choices), model_pending=self.model_pending,
                 local_models=self.local_models,
                 activity=self.activity,
                 settings_pending=self.settings_request is not None,
@@ -317,7 +355,10 @@ class Session(InputQueue):
                 snapshot["state"] = self.state
                 snapshot["controls"] = self.specs
                 if self.phase == "ready":
-                    snapshot["saved_conditions"] = saved_conditions(self.state.get("settings", {}))
+                    snapshot["saved_conditions"] = saved_conditions(self.state.get("settings", {})) + [
+                        f"화면 관찰 {state} {model_profiles.short_name(self.model_choices[slot])}"
+                        for slot, state in (("on", "켤 때"), ("off", "끌 때")) if self.model_choices[slot]
+                    ]
                     snapshot["recent"] = self.recent
             return snapshot
 

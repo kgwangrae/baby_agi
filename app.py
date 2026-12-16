@@ -12,7 +12,7 @@ import threading
 import webbrowser
 
 from interaction import single_runtime
-from web import archive, gguf
+from web import archive
 from web.records import COLLECTIONS, PAGE_SIZE, cleanup_preview, export_records, read_page, remove_reviewed
 from web.session import Session
 
@@ -136,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
                 if size <= 0 or self.headers.get("Transfer-Encoding"):
                     raise ValueError("GGUF 파일 크기를 확인할 수 없어요.")
                 self.connection.settimeout(120)
-                session.use_gguf(stream=self.rfile, length=size)
+                session.choose_model(self.headers.get("X-Baby-Slot", ""), stream=self.rfile, length=size)
                 return self.send(200, {})
             if not 0 < size <= 65536:
                 raise ValueError("한 번에 보낼 내용이 너무 길어요. 나눠 보내 주세요.")
@@ -173,11 +173,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             elif self.path == "/model-plan":
                 out = {"names": session.plan_models()}
-            elif self.path == "/gguf-models":
-                tags = gguf.models(gguf.local_url())
-                out = {"names": sorted(name for name, local in tags.items() if local)}
-            elif self.path == "/gguf-select" and isinstance(data.get("name"), str):
-                session.use_gguf(data["name"])
+            elif self.path == "/model-catalog":
+                out = session.model_catalog()
+            elif self.path == "/model-select" and isinstance(data.get("name"), str):
+                session.choose_model(data.get("slot"), data["name"], download=data.get("download") is True)
                 out = {}
             elif self.path == "/action":
                 # 정리 도중 다른 탭에서 모델을 시작하거나 앱을 종료하지 않도록 순서를 지킨다.

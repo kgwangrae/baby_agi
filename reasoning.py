@@ -225,7 +225,9 @@ class ReasoningEngine:
         body_state: BodyState | None = None,
     ) -> None:
         self._fixed_model = model_name or os.getenv("AGI_OLLAMA_MODEL")
-        self._local_choice = ""
+        self._choices = model_profiles.slot_choices(None)
+        self._local_choice = ""  # 지금 화면 관찰 상태에 적용된 직접 선택
+        self._think_off = False
         self.model_name = self._fixed_model or self.DEFAULT_MODEL_NAME
         self.model_label = ""
         self._profile: model_profiles.Profile | None = None
@@ -242,15 +244,32 @@ class ReasoningEngine:
     def automatic_model(self) -> bool:
         return self._profile is not None and not (self._fixed_model or self._local_choice)
 
-    def select_model(self, eyes: bool, *, choice: str | None = None) -> str:
+    def select_model(self, eyes: bool, *, choices: dict[str, str] | None = None) -> str:
+        """화면 관찰 상태에 맞는 모델을 고른다. choices는 켤 때·끌 때 직접 고른 로컬 모델이다."""
         server = model_profiles.local_server(self.ollama_chat_url)
         if server and self._profile is None:
             self._profile = model_profiles.detect()
-        local = self._local_choice if choice is None or not server else choice
+        if choices is not None:
+            self._choices = model_profiles.slot_choices(choices)
+        local = self._choices["on" if eyes else "off"] if server else ""
+        other = self._choices["off" if eyes else "on"] if server else ""
+        turn = "끄면" if eyes else "켜면"
+        missing = ""
+        think_off = False
+        if local:
+            try:
+                # 생각 과정을 따로 내는 모델은 호출 토큰 한도를 답보다 먼저 쓸 수 있어 끄고 요청한다.
+                think_off = "thinking" in model_profiles.capabilities(server, local)
+            except LookupError:
+                # 지운 모델을 계속 요청하면 모든 추론이 실패한다. 선택은 남겨 두어 다시 설치하면 쓴다.
+                missing, local = local, ""
+            except (OSError, http.client.HTTPException, ValueError):
+                pass  # 조회만 실패했다면 고른 모델을 그대로 요청한다.
         name = local or self._fixed_model or self.model_name
         if local:
             self.model_label = model_profiles.short_name(local) + " · 직접 선택"
-            note = "이번 실행에서만 고정 · 화면 관찰을 켜도 같은 모델을 사용합니다."
+            note = f"{self._profile.device}\n화면 관찰을 {turn} " + (
+                model_profiles.short_name(other) if other else "기본 모델")
         elif self._fixed_model:
             self.model_label = model_profiles.short_name(name) + " · 고정"
             note = "직접 지정"
@@ -262,11 +281,18 @@ class ReasoningEngine:
                 if self._profile.screen_on != self._profile.screen_off:
                     note += f"\n자동 선택 기준 · 화면 관찰 켬 {self._profile.screen_on}B · 끔 {self._profile.screen_off}B"
                 note += "\n자동 전환을 쓰려면 AGI_OLLAMA_MODEL 설정을 해제하고 다시 시작하세요."
+            if other:
+                note += f"\n화면 관찰을 {turn} {model_profiles.short_name(other)}"
         elif not server:
             self.model_label = model_profiles.short_name(self.model_name) + " · 별도 서버"
             note = "별도 서버 · 자동 전환 꺼짐"
         else:
-            name, self.model_label, note = model_profiles.select(self._profile, eyes, server, current=self.model_name)
+            name, self.model_label, note = model_profiles.select(
+                self._profile, eyes, server, current=self.model_name, other_choice=other)
+        if missing:
+            self.model_label += " · 선택한 모델 없음"
+            note += (f"\n선택한 모델({missing})이 설치 목록에 없어 기본 모델을 사용합니다."
+                     "\n상태에서 다시 받거나 다른 모델을 고르세요.")
         if model_profiles.installed_name(name) != model_profiles.installed_name(self.model_name):
             warning = self.release_model()
             if warning:
@@ -275,6 +301,11 @@ class ReasoningEngine:
             self._model_used = False
         self.model_name = name
         self._local_choice = local
+        self._think_off = think_off
+        self._trace("model_selection", {
+            "screen_observation": eyes, "choices": dict(self._choices), "model": name,
+            "label": self.model_label, "think_disabled": think_off,
+        })
         return f"{self.model_name}\n{note}"
 
     def release_model(self, *, exiting: bool = False) -> str:
@@ -475,6 +506,7 @@ class ReasoningEngine:
             ],
             "stream": False,
             "format": "json",
+            **({"think": False} if self._think_off else {}),
             "options": {
                 "temperature": self.LLM_TEMPERATURE,
                 "stop": self.OLLAMA_STOP_TOKENS,
@@ -1056,6 +1088,7 @@ class ReasoningEngine:
                 {"role": "user", "content": user_prompt},
             ],
             "stream": False,
+            **({"think": False} if self._think_off else {}),
             "options": {
                 "temperature": self.COMPRESS_TEMPERATURE,
                 "stop": self.OLLAMA_STOP_TOKENS,

@@ -1075,6 +1075,49 @@ class LocalAppTests(unittest.TestCase):
         self.assertIsNone(self.session.requested_model())
         self.assertIn("32B 설치 실패", self.session.install_note)
 
+    def test_screen_specific_model_choice_applies_between_turns_and_survives_restart(self):
+        import model_profiles
+        from web import gguf
+
+        tag = "baby-large:latest"
+        seen = []
+
+        def run(session, commands, step):
+            # 명령을 하나 처리할 때마다 적용된 모델을 적는다. 첫 틈에 step을 하고 다음 틈에 끝낸다.
+            steps = [step, lambda: session.action(dict(action="quit", id="end"))]
+
+            def idle(_):
+                seen.append(session.state["model_info"].splitlines()[0])
+                steps.pop(0)()
+
+            session.action(dict(action="start", id="start", observe=False))
+            session.report("state", {"body_state": {}, "eyes_enabled": False})
+            for i, command in enumerate(commands):
+                session.action(dict(action="send", id=str(i), text=command))
+            with patch.object(session, "wait", side_effect=idle):
+                main.main_loop(ui=session, eyes_enabled=False, interval_sec=0)
+
+        modules = {"chromadb": Mock(), "sentence_transformers": Mock()}
+        with patch.dict(sys.modules, modules), redirect_stdout(StringIO()):
+            sys.modules.pop("main", None)
+            import main
+
+            engine = Mock(arousal=0.0, valence=0.0, mood=0.0)
+            engine.to_prompt_token.return_value = ""
+            with patch.dict("os.environ", AGI_OLLAMA_MODEL="", AGI_OLLAMA_CHAT_URL=model_profiles.CHAT_URL),                     patch.object(main, "EmotionEngine", return_value=engine), patch.object(main, "MemoryManager"),                     patch.object(model_profiles, "detect", return_value=model_profiles.Profile("PC", 7, 14)),                     patch.object(model_profiles, "installed_models", return_value={model_profiles.MODELS[7].lower()}),                     patch.object(model_profiles, "capabilities", return_value={"completion"}),                     patch.object(gguf, "models", return_value={tag: True}),                     patch.object(gguf, "request", return_value={"capabilities": ["completion"]}):
+                run(self.session, ["/상태", "/상태"], lambda: self.session.choose_model("off", tag))
+                self.assertEqual(seen, [model_profiles.MODELS[7], tag])
+                self.assertIsNone(self.session.requested_model())
+                # 다시 실행하면 화면에서 고르지 않아도 저장한 선택으로 시작하고, 관찰을 켜면 그쪽 모델로 바꾼다.
+                restarted = Session()
+                self.assertEqual(restarted.model_choices, {"on": "", "off": tag})
+                self.assertIn("화면 관찰 끌 때 " + tag, restarted.snapshot(0)["saved_conditions"])
+                del seen[:]
+                run(restarted, ["/상태", "/화면 켜기"], lambda: None)
+                self.assertEqual(seen, [tag, model_profiles.MODELS[7]])
+                self.assertIn("끄면 " + tag, restarted.state["model_info"])
+        self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": tag})
+
     def test_app_commands_reach_the_main_loop_and_survive_restart(self):
         # 모델과 DB만 대체하고 실제 명령 처리·상태 저장·다시 읽기를 거친다.
         modules = {

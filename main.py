@@ -12,6 +12,7 @@ from typing import Any
 import experiment
 import config
 import model_loading
+import model_profiles
 from activity_log import ActivityLog, source_identity
 from embedding_input import embedding_mode
 from body import BodyState
@@ -93,6 +94,8 @@ class RuntimeState:
     automatic_model: bool = False
     model_label: str = ""
     model_info: str = ""  # 실행할 장비에서 다시 결정한다.
+    # 화면 관찰을 켤 때·끌 때 직접 고른 로컬 모델. 빈 값은 장비 기준 선택이다.
+    model_choices: dict[str, str] = field(default_factory=lambda: model_profiles.slot_choices(None))
     last_inner_event: dict[str, Any] = field(default_factory=dict)
     inner_event_expires_at: float = 0.0
     recall_cue: str = ""  # 현재 생각의 검색 단서. 지속되는 대화 기록과 분리한다.
@@ -149,6 +152,7 @@ class RuntimeState:
             last_notice=remove_forbidden_han(str(data.get("last_notice", ""))),
             last_user_message=remove_forbidden_han(str(data.get("last_user_message", ""))),
             eyes_enabled=eyes_enabled,
+            model_choices=model_profiles.slot_choices(data.get("model_choices")),
             emotion_token=str(data.get("emotion_token", "")),
             surprise=surprise,
             last_visual_summary=remove_forbidden_han(str(data.get("last_visual_summary", ""))),
@@ -182,12 +186,14 @@ def main_loop(
     hippocampus = MemoryManager(body_state=runtime_state.body_state, encoder=emotion_net.encoder)
     cortex = ReasoningEngine(body_state=runtime_state.body_state)
 
-    def refresh_model(choice: str | None = None) -> None:
-        runtime_state.model_info = cortex.select_model(eye.enabled, choice=choice)
+    def refresh_model(choices: dict[str, str] | None = None) -> None:
+        if choices is not None:
+            runtime_state.model_choices = model_profiles.slot_choices(choices)
+        runtime_state.model_info = cortex.select_model(eye.enabled, choices=runtime_state.model_choices)
         runtime_state.model_label = cortex.model_label
         runtime_state.automatic_model = cortex.automatic_model
-        if choice is not None:
-            ui.report("model_done", choice)
+        if choices is not None:
+            ui.report("model_done", choices)
         print(f"[System] 추론 모델 · {runtime_state.model_info}", flush=True)
 
     refresh_model(ui.requested_model())
@@ -206,7 +212,7 @@ def main_loop(
     )
 
     journal = ActivityLog({
-        **source_identity(), "model": cortex.model_name,
+        **source_identity(), "model": cortex.model_name, "model_choices": runtime_state.model_choices,
         "embedding_model": config.EMBEDDING_MODEL_NAME,
         "embedding_revision": model_loading.LOADED_EMBEDDING_REVISION,
         "requested_embedding_revision": config.EMBEDDING_MODEL_REVISION,
@@ -260,9 +266,9 @@ def main_loop(
             now = time.monotonic()
             rest_seconds = _advance_rest(runtime_state, emotion_net, scheduler, now - rest_started, now)
             # 모델 설치는 대화 입력이 아니다. 진행 중인 도구 호출과 후속 판단은 같은 모델로 마친다.
-            choice = ui.requested_model()
-            if choice is not None:
-                refresh_model(choice)
+            choices = ui.requested_model()
+            if choices is not None:
+                refresh_model(choices)
                 report("state", _runtime_payload(eye, emotion_net, runtime_state))
             requested = ui.requested_settings()
             if requested is not None:
@@ -1785,6 +1791,7 @@ def _runtime_payload(eye: VisualObserver, emotion_net: EmotionEngine, state: Run
         "automatic_model": state.automatic_model,
         "model_label": state.model_label,
         "model_info": state.model_info,
+        "model_choices": state.model_choices,
         "emotion_token": state.emotion_token,
         "arousal": emotion_net.arousal,
         "valence": emotion_net.valence,

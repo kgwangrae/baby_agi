@@ -152,7 +152,7 @@ async function api(path, data, headers = {}) {
       headers: { "X-Baby": key, "Content-Type": data instanceof Blob ? "application/zip" : "application/json", ...headers },
       body: data instanceof Blob ? data : JSON.stringify(data),
       signal: ["backup", "restore", "reset", "remove", "gguf-import"].includes(path) ? undefined
-        : AbortSignal.timeout(path === "export" ? 120000 : path === "gguf-select" ? 20000 : 15000),
+        : AbortSignal.timeout(path === "export" ? 120000 : path === "model-select" ? 20000 : 15000),
     });
   } catch {
     throw new Error("응답을 받지 못했어요. Baby 실행 창이 열려 있는지 확인해 주세요.");
@@ -227,12 +227,9 @@ function controls() {
   recordControls();
   storageControls();
   settingControls();
-  $("gguf").hidden = !["ready", "running"].includes(current?.phase) || !current?.local_models;
-  $("gguf").disabled = !connected || busy || checkingModels || !!current?.installing || (active && current.model_pending);
-  $("prepareModel").hidden = $("gguf").hidden || !!current?.model_choice;
-  $("prepareModel").disabled = $("gguf").disabled;
+  modelControls();
   $("refreshModel").hidden = current?.phase !== "running" || !current.state.automatic_model;
-  $("refreshModel").disabled = $("gguf").disabled || !active || !!current?.activity || !!current?.pending.length;
+  $("refreshModel").disabled = modelsLocked() || !active || !!current?.activity || !!current?.pending.length;
   for (const id of ["sleepBtn", "eyesBtn"]) {
     $(id).hidden = current?.phase !== "running";
     $(id).disabled = !active || !!current?.pending.length;
@@ -260,6 +257,7 @@ function render(data) {
     if (!$("memory").hidden) records(0, false);
   }
   acknowledge(data.accepted);
+  syncModels();
   $("modelBadge").hidden = !live || !state.model_label;
   setText("modelBadge", state.model_label || "");
   setText("phase", phases[phase]);
@@ -272,7 +270,7 @@ function render(data) {
   if (importingGGUF && !$("modelDialog").open) modelNotes.push("GGUF 등록이 끝날 때까지 이 탭을 열어 두세요.");
   if (data.model_pending && !data.installing && ["ready", "loading", "running"].includes(phase)) {
     const when = phase === "running" ? "다음 작업 전에 적용" : "시작할 때 적용";
-    modelNotes.push(when + " · " + (data.model_choice || "기본 모델 설정"));
+    modelNotes.push(when + " · " + modelSummary(data.model_choices));
   }
   $("modelInstallNote").hidden = !modelNotes.some(Boolean);
   setText("modelInstallNote", modelNotes.filter(Boolean).join("\n"));
