@@ -1,12 +1,12 @@
 "use strict";
 
-// 화면 관찰을 켤 때와 끌 때 쓸 추론 모델을 따로 고른다. 고르는 것만으로는 바꾸거나 내려받지 않는다.
+// 시각 모델을 켤 때와 끌 때 쓸 추론 모델을 따로 고른다. 고르는 것만으로는 바꾸거나 내려받지 않는다.
 const slotPick = $("modelSlot"), modelPick = $("modelChoice");
 const files = $("modelFiles"), folder = $("modelFolder");
 const modelDialog = $("modelDialog");
 const slotNames = { on: "켤 때", off: "끌 때" };
 let catalog = null, catalogError = "", loadingCatalog = false;
-let modelDirty = false, modelProblem = "", shownEyes = null, importSlot = "on";
+let modelDirty = false, modelProblem = "", shownVlm = null, importSlot = "on";
 let catalogRevision = -1, wasPending = false;
 function warnTransfer(event) {
   event.preventDefault();
@@ -20,6 +20,11 @@ function modelsShown() {
 function modelsLocked() {
   return !connected || busy || checkingModels || !!current?.installing
     || (current?.phase === "running" && current.model_pending);
+}
+function ocrOnly() {
+  // 실행 중에는 다음 작업에 예약한 선택과 현재 적용된 설정이 다를 수 있다.
+  const choices = current?.phase === "running" ? current.state.model_choices : current?.model_choices;
+  return choices?.vision === "ocr";
 }
 function slotModels(slot) {
   const group = catalog?.slots[slot];
@@ -44,7 +49,8 @@ function modelLabel(slot, name) {
 function modelSummary(choices) {
   const summary = choices.on && choices.on === choices.off ? "켬·끔 모두 " + modelLabel("on", choices.on)
     : Object.keys(slotNames).map(slot => slotNames[slot] + " " + modelLabel(slot, choices[slot])).join(" · ");
-  return choices.vision === "ocr" && current?.model_files?.vision ? summary + " · OCR만 사용" : summary;
+  if (choices.vision === "ocr") return summary + " · OCR만 사용";
+  return ocrOnly() ? summary + " · 시각 모델 허용" : summary;
 }
 function showChoice() {
   if (!catalog) return;
@@ -101,15 +107,15 @@ async function loadCatalog() {
 }
 function syncModels() {
   if (!modelsShown()) return;
-  const eyes = current.phase === "running" ? !!current.state.eyes_enabled : $("observe").checked;
+  const vlmEnabled = !ocrOnly();
   // 두 번의 상태 조회 사이에 등록이나 삭제가 끝난 경우도 반영한다.
   const settled = catalogRevision !== current.model_revision || (wasPending && !current.model_pending);
   wasPending = !!current.model_pending;
   if (modelDirty && modelPick.value === requestedModel()) modelDirty = false;
-  if (eyes !== shownEyes && !modelDirty) {
-    // 처음 열 때와 관찰 상태가 바뀔 때는 지금 상태에 쓸 모델부터 보여 준다.
-    shownEyes = eyes;
-    slotPick.value = eyes ? "on" : "off";
+  if (vlmEnabled !== shownVlm && !modelDirty) {
+    // 처음 열 때와 시각 모델 설정이 바뀔 때는 지금 상태에 쓸 모델부터 보여 준다.
+    shownVlm = vlmEnabled;
+    slotPick.value = vlmEnabled ? "on" : "off";
     fillModels();
   }
   // 설치나 전환이 끝나면 설치 여부가 달라졌을 수 있다.
@@ -149,7 +155,8 @@ function modelControls() {
   $("reloadModels").disabled = !shown || locked || loadingCatalog;
   const reset = picked?.name === "" && !!current?.model_choices?.[slotPick.value];
   const active = current?.phase === "running" ? current.state.model_info?.split("\n")[0] : "";
-  const activeSlot = current?.state?.eyes_enabled ? "on" : "off";
+  const ocr = ocrOnly();
+  const activeSlot = ocr ? "off" : "on";
   const retry = active && !current.model_pending && activeSlot === slotPick.value && !modelDirty
     && picked?.installed && picked.name && modelKey(active) !== modelKey(picked.tag);
   $("deleteModel").hidden = !picked?.installed || !picked.digest;
@@ -159,8 +166,9 @@ function modelControls() {
   $("applyModel").disabled = !ready || locked || !(importing || (picked && (picked.download || modelDirty || reset || retry)));
   setText("modelHint", shown ? modelHint() : "");
   modelPick.title = modelPick.selectedOptions[0]?.text || "";
-  // 긴 모델명이 잘리는 좁은 화면에서도 다운로드 용량을 볼 수 있게 한다.
-  setText("modelMeta", [picked?.parameters, picked?.quantization, picked?.gb && sizeText(picked.gb),
+  // 선택란이 좁아 이름이 잘려도 적용하거나 내려받을 모델의 전체 태그를 확인할 수 있게 한다.
+  const tag = importing ? "" : picked?.tag || modelPick.value;
+  setText("modelMeta", [tag, picked?.parameters, picked?.quantization, picked?.gb && sizeText(picked.gb),
     picked?.installed ? "설치됨" : picked?.gb && "미설치"].filter(Boolean).join(" · "));
   const choices = current?.model_choices || {};
   setText("modelSummary", modelDirty ? "아직 적용하지 않은 선택이 있어요."
@@ -173,20 +181,35 @@ function modelControls() {
   if (!info) return;
   setText("embeddingName", info.embedding);
   setText("visionName", info.vision);
-  const ocr = choices.vision === "ocr";
-  setText("visionMode", ocr ? "글자 인식(OCR)만" : "시각 모델 사용");
-  setText("switchVision", ocr ? "시각 모델 사용" : "OCR만 사용");
+  setText("visionMode", ocr ? "글자 인식(OCR)만" : current.state.vision_unavailable
+    ? "시각 모델을 불러오지 못해 OCR 사용" : "시각 모델 허용");
+  setText("switchVision", ocr ? "시각 모델 허용" : "OCR만 사용");
   $("switchVision").disabled = locked;
+  $("prepareBrowser").disabled = locked;
   for (const button of [$("prepareVision"), $("prepareEmbedding")]) {
     button.hidden = current.phase !== "ready";
     button.disabled = locked;
   }
 }
-$("switchVision").onclick = () => act("vision", { ocr: current.model_choices.vision !== "ocr" });
+$("switchVision").onclick = () => prepareAndShow("vision", { ocr: current.model_choices.vision !== "ocr" });
+function showModelNote(panel) {
+  // 두 설정을 함께 펼쳐도 진행 상황과 다시 시도할 버튼이 같은 곳에 보이게 한다.
+  const note = $("modelInstallNote");
+  $(panel).after(note);
+  if (note.getClientRects().length && !document.querySelector("dialog[open]"))
+    note.scrollIntoView({ block: "center" });
+}
+async function prepareAndShow(action, fields) {
+  await act(action, fields);
+  showModelNote(action === "prepare_models" ? "modelPanel" : "filePanel");
+}
 function prepareFile(kind) {
   dialog("모델 파일을 받을까요?", current.model_files[kind] + "\n캐시에 없는 파일을 내려받아요.",
-    "다운로드", () => act("prepare_file", { kind }));
+    "다운로드", () => prepareAndShow("prepare_file", { kind }));
 }
+$("prepareBrowser").onclick = () => dialog("놀이방 브라우저를 준비할까요?",
+  "기본 페이지를 열어 확인해요. 필요한 Chromium이 없으면 인터넷에서 내려받아요.\n\n공개 웹 탐색 권한은 바뀌지 않아요.",
+  "확인 및 설치", () => prepareAndShow("prepare_file", { kind: "browser" }));
 $("prepareVision").onclick = () => prepareFile("vision");
 $("prepareEmbedding").onclick = () => prepareFile("embedding");
 $("deleteModel").onclick = () => {
@@ -208,7 +231,7 @@ $("deleteModel").onclick = () => {
       await poll();
       controls();
     }
-  });
+  }, { danger: true });
 };
 async function chooseModel(slot, name, download) {
   checkingModels = true;
@@ -218,9 +241,10 @@ async function chooseModel(slot, name, download) {
   } catch (e) {
     modelProblem = e.message;
   } finally {
+    await poll();
     checkingModels = false;
     controls();
-    poll();
+    if (!modelProblem) showModelNote("modelPanel");
   }
 }
 function openImport(slot) {
@@ -253,7 +277,7 @@ $("applyModel").onclick = () => {
   const when = current.phase === "running" ? "다음 작업 전에" : "Baby를 시작할 때";
   const license = picked.tag.startsWith("exaone3.5:") ? "\nEXAONE 3.5는 비상업 연구용이에요." : "";
   dialog("모델을 받을까요?", picked.label + " · " + sizeText(picked.gb) + license
-    + "\n\n이 컴퓨터의 Ollama에 설치합니다. 설치가 끝나면 화면 관찰을 " + slotNames[slot] + " 쓰도록 " + when + " 적용해요.",
+    + "\n\n이 컴퓨터의 Ollama에 설치합니다. 설치가 끝나면 시각 모델을 " + slotNames[slot] + " 쓰도록 " + when + " 적용해요.",
     "다운로드", () => chooseModel(slot, name, true));
 };
 let imports = [], registerOnly = false;
@@ -338,7 +362,7 @@ function checkImports() {
   setText("useModel", registerOnly ? (available ? available + "개 등록" : "등록") : "등록 후 적용");
   $("useModel").disabled = !available || importingModel;
   setText("modelPolicy", !imports.length ? "" : registerOnly ? "등록 후 사용할 모델을 따로 선택하세요."
-    : "등록하면 화면 관찰을 " + slotNames[importSlot] + " 쓰도록 적용해요.");
+    : "등록하면 시각 모델을 " + slotNames[importSlot] + " 쓰도록 적용해요.");
 }
 function showImports(groups, message = "") {
   registerOnly = groups.length > 1 || !!message;

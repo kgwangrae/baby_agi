@@ -25,22 +25,51 @@
   <main>
     <section class="chat panel" aria-label="대화">
       <div class="chatHead"><h1>대화</h1><button id="modelBadge" class="link" aria-controls="status" title="추론 모델과 전환 조건 보기" hidden></button></div>
+      <div id="chatStatus" class="line" hidden>
+        <details>
+          <summary id="chatSummary"><span><span id="chatIdentity"></span><small id="chatUsage"></small></span></summary>
+          <p id="chatMembers"></p>
+          <small id="chatPauseHelp">멈춰도 이미 받은 말은 처리해요.</small>
+        </details>
+        <div class="chatActions">
+          <button id="manageLan" aria-controls="lanDialog" aria-haspopup="dialog" hidden>연결 관리</button>
+          <button id="pauseChat"></button>
+        </div>
+      </div>
       <div id="intro">
         <img src="/logo.svg" alt="">
         <h2 id="welcome">Baby와 대화해 보세요</h2>
         <p id="hint">이 컴퓨터에 저장된 기억이 있으면 불러와요.</p>
         <div id="setup" hidden>
-          <label><input type="checkbox" id="observe"> 시작할 때 화면 관찰 켜기</label>
-          <p>마우스 포인터가 있는 화면을 캡처해요.<br>화면에 보이는 내용이 기억에 남을 수 있어요.</p>
+          <button id="openSetup" class="link" aria-controls="status">모델과 브라우저 준비 ›</button>
+          <label><input type="checkbox" id="observe"> 시작할 때 화면 관찰 권한 켜기</label>
+          <p>Baby가 마우스 포인터가 있는 화면을 볼 수 있어요.<br>화면에 보이는 내용이 기억에 남을 수 있어요.</p>
+          <label><input type="checkbox" id="publicWeb" aria-describedby="webWarning"> 이번 실행에 공개 웹 탐색 허용</label>
+          <p id="webWarning">브라우저와 자작 코드에 함께 적용돼요. 주소·검색어에 담긴 파일 내용도 외부로 나갈 수 있어요. Baby 전용 쿠키를 사용해요.</p>
+          <details id="chatSetup">
+            <summary id="chatSetupLabel">대화방·기기 간 연결 · 선택</summary>
+            <label id="lanMode"><input type="checkbox" id="lanChat" autocomplete="off"> 기기 간 직접 연결</label>
+            <div id="localSetup">
+              <p>같은 컴퓨터와 계정에서 방 이름은 같게, Baby 이름은 서로 다르게 적으세요. 둘 다 비우면 연결하지 않아요.</p>
+              <label>방 이름<input id="chatRoom" autocomplete="off" placeholder="예) 놀이터"></label>
+            </div>
+            <p id="lanSetup" hidden>같은 네트워크나 Tailscale에서 각자 다른 Baby 이름을 쓰세요. 시작한 뒤 대화창 위 <strong>연결 관리</strong>에서 한쪽이 초대하고 양쪽이 승인해요.</p>
+            <label>Baby 이름<input id="chatName" autocomplete="off" placeholder="예) 다람"></label>
+            <label>자동 전송 한도(회)<input id="chatLimit" type="number" min="0" required aria-describedby="chatHelp"></label>
+            <small id="chatHelp">이번 실행에만 적용해요. 0은 무제한이에요.</small>
+            <p>Baby가 고른 상대에게 보낸 말에 개인 정보가 담길 수 있어요.<span id="localHistory"> 아직 받지 않은 말은 이 기기에 남아요. 같은 방과 이름으로 들어오면 이어서 받아요.</span></p>
+          </details>
           <details id="savedConditions" hidden>
             <summary></summary><p></p>
           </details>
           <details id="recentExperiment" hidden>
             <summary></summary>
-            <p>교정한 말을 다시 읽지 않아도 맞힐까요? 선택한 문답은 지우지 않고, 시작부터 첫 질문을 마칠 때까지 혼자 생각할 때도 최근 대화에서 빼요. 사건 기억·수첩·직전 판단에는 같은 단서가 남을 수 있어요.</p>
+            <p><span id="recentRange"></span>첫 질문 전에 Baby가 혼자 생각하면 오래된 문답부터 밀려날 수 있어요.</p>
+            <p>선택한 문답은 지우지 않고 시작부터 첫 질문을 마칠 때까지 빼요. 더 오래된 문답으로 채우지 않아요. 사건 기억·수첩·직전 판단에는 같은 단서가 남을 수 있어요.</p>
             <label><input id="omitAll" type="checkbox">전체 선택</label>
             <div id="recentTurns"></div>
           </details>
+          <p id="recentOff" hidden>‘참고할 최근 기록 수’가 0건이라 첫 질문에 최근 대화를 보내지 않아요.</p>
           <p id="screenHint" hidden>화면에 남은 답을 읽을 수 있어요. 비교할 때는 화면 관찰을 꺼 주세요.</p>
           <p id="remote" hidden></p>
           <button id="start" class="primary">Baby 시작하기</button>
@@ -54,13 +83,18 @@
           <div role="status"><span id="activity"></span><span id="queued"></span></div>
           <button id="liveTrace" class="link" hidden>활동 보기 ›</button>
           <button id="cancel" hidden>작업 중단</button>
+          <button id="stopPlayroom" hidden></button>
         </div>
         <form id="chatForm">
           <textarea id="message" rows="1" aria-label="메시지" placeholder="Baby에게 메시지를 보내세요"></textarea>
           <button id="send" class="primary" type="submit">보내기</button>
         </form>
-        <div class="foot"><small>Enter로 보내기 · Shift + Enter로 줄 바꾸기</small>
-          <button id="help" class="link">명령어</button></div>
+        <div class="foot">
+          <small>Enter로 보내기 · Shift + Enter로 줄 바꾸기</small>
+          <label title="다른 사람이나 모델의 말을 옮길 때만 이름을 적으세요.">말한 이
+            <input id="speaker" placeholder="나" autocomplete="off">
+          </label>
+        </div>
       </div>
     </section>
     <aside id="side" class="panel" aria-label="상태와 기록">
@@ -77,9 +111,10 @@
         </div>
         <details id="modelPanel" hidden>
           <summary><span>추론 모델 선택<small id="modelSummary"></small></span></summary>
-          <label class="select">화면 관찰<select id="modelSlot" title="화면 관찰을 켜거나 끄지 않고 각 경우에 쓸 모델을 정해요.">
+          <label class="select">시각 모델<select id="modelSlot" aria-describedby="slotHint">
             <option value="on">켤 때</option><option value="off">끌 때</option>
           </select></label>
+          <small id="slotHint">화면 관찰 권한과 관계없이 시각 모델을 켤 때와 끌 때의 추론 모델을 따로 정해요.</small>
           <label class="select">모델<select id="modelChoice" aria-describedby="modelMeta modelHint"></select></label>
           <small id="modelMeta"></small>
           <p id="modelHint" role="status"></p>
@@ -94,28 +129,33 @@
           </div>
         </details>
         <details id="filePanel" hidden>
-          <summary>모델 파일</summary>
+          <summary>모델 파일과 브라우저</summary>
           <p>기억 검색 · 임베딩<small id="embeddingName"></small></p>
           <button id="prepareEmbedding">임베딩 준비</button>
           <div>
-            <p>화면 관찰 · <span id="visionMode"></span><small id="visionName"></small></p>
+            <p>이미지 읽기 · <span id="visionMode"></span><small id="visionName"></small></p>
             <div class="modelActions">
               <button id="prepareVision">시각 모델 준비</button>
               <button id="switchVision"></button>
             </div>
           </div>
+          <p>놀이방 · Chromium<small>브라우저가 열리지 않으면 설치와 실행을 확인하세요.</small></p>
+          <button id="prepareBrowser">브라우저 준비</button>
         </details>
         <p id="modelInfo" tabindex="-1" hidden></p>
         <p id="modelInstallNote" role="status" hidden></p>
         <div id="stateBody" hidden>
           <div class="control"><span class="symbol moon" aria-hidden="true">☾</span><div>수면<strong id="sleep"></strong><small id="speedNote"></small></div><button id="sleepBtn"></button></div>
-          <div class="control"><span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8m-4-3v3"/></svg></span><div>화면 관찰<strong id="eyes"></strong></div><button id="eyesBtn" aria-describedby="eyes"></button></div>
+          <div class="control"><span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8m-4-3v3"/></svg></span><div>화면 관찰 권한<strong id="eyes"></strong></div><button id="eyesBtn" aria-describedby="eyes"></button></div>
           <p id="settingsWait" role="status" hidden></p>
           <div class="line"><h3>몸 상태</h3><button id="trend">정서 변화 보기</button></div>
+          <small id="trendNotice" hidden>Baby를 시작하면 이번 실행의 정서 변화를 볼 수 있어요.</small>
           <div id="meters"></div>
+          <details id="sleepProgress" hidden><summary>이번 수면 중 피로 변화</summary><div id="sleepStats"></div></details>
           <details><summary>몸과 정서 수치</summary><div id="scores"></div></details>
+          <details><summary>도구와 관찰</summary><div id="playroom"></div></details>
           <h3>최근 기록</h3>
-          <details><summary>마지막 화면 요약</summary><small id="screenNote" hidden>마지막으로 저장한 내용이에요. 지금 화면과 다를 수 있어요.</small><div id="screen"></div></details>
+          <details><summary>마지막 관찰 요약</summary><small id="screenNote" hidden>가장 최근에 자동으로 관찰한 내용이에요. 도구로 직접 본 내용은 활동 기록에서 확인하세요.</small><div id="screen"></div></details>
           <details><summary>마지막 대화와 속생각</summary><div id="thought"></div></details>
           <details><summary>꿈과 자발적인 생각</summary><div id="dream"></div></details>
           <details><summary>직전 판단과 도구 결과</summary><div id="experience"></div></details>
@@ -124,20 +164,33 @@
       <section id="memory" class="view" hidden>
         <div class="line"><h2>저장된 기억</h2><button id="refresh">새로고침</button></div>
         <details id="storage"><summary>실험 상태 백업·복원</summary>
-          <p>Baby를 시작하기 전에 전체 상태를 ZIP으로 보관하거나 비교할 파트만 바꿀 수 있어요.</p>
-          <button id="backup">전체 ZIP 백업</button>
+          <p id="storageNotice" role="status" hidden></p>
+          <p>기억·대화·설정·활동 기록·자작 도구와 놀이방 작업 파일을 ZIP으로 저장해요.</p>
+          <small>놀이방은 <code>playroom/</code> 바로 아래의 지원 파일만 담아요. 텍스트는 16 KiB, 이미지는 8 MiB까지예요.</small>
+          <label><input type="checkbox" id="includeCookies"> Baby 웹 쿠키도 백업</label>
+          <small>사이트에서 Baby를 식별할 수 있어요. 쿠키가 든 ZIP은 공유하지 마세요.</small>
+          <button id="backup" class="downloadAction">전체 ZIP 백업</button>
+          <p id="backupResult" role="status"></p>
           <fieldset id="storageFields"><legend>복원·초기화할 범위</legend>
-            <label>대상 <select id="scope"></select></label>
-            <p id="scopeHint"></p>
+            <select id="scope" aria-label="복원·초기화할 범위" aria-describedby="scopeHint">
+              <option value="" selected disabled>범위를 선택하세요</option>
+            </select>
+            <p id="scopeHint" aria-live="polite" hidden></p>
             <label>백업 ZIP <input id="zip" type="file" accept=".zip"></label>
-            <div class="actions"><button id="restore">선택 범위 복원</button><button id="reset">선택 범위 초기화</button></div>
+            <div class="actions"><button id="restore" class="primary">선택 범위 복원</button><button id="reset">선택 범위 초기화</button></div>
+            <small id="resetHint">초기화하면 ZIP을 사용하지 않고 선택한 자료를 지워요.</small>
+            <p id="storageResult" role="status" tabindex="-1"></p>
           </fieldset>
-          <p id="storageResult" role="status"></p>
         </details>
-        <details><summary>기억 다운로드</summary>
-          <p>현재 기억·사실 수첩·저장 상태와 마지막으로 기록한 실행의 추론·도구 기록을 함께 받아요. 복원 뒤에는 두 시점이 다를 수 있어요.</p>
-          <p>프로젝트의 <code>debug_dumps</code> 폴더에도 같은 파일이 남아요. <strong>공유 전에 도구로 읽은 일기·메모, 수첩·대화·모델 입력과 화면 내용을 확인해 주세요.</strong></p>
-          <button id="export">텍스트 파일 다운로드</button><p id="downloadStatus" role="status"></p>
+        <details class="download"><summary>기억 다운로드</summary>
+          <p>복원하려면 <strong>실험 상태 백업·복원 → 전체 ZIP 백업</strong>을 이용하세요.</p>
+          <button class="downloadAction" id="reviewZip" aria-describedby="reviewHint">검토용 ZIP 다운로드</button>
+          <small id="reviewHint">마지막으로 기록한 실행에서 최근 작업을 최대 10개까지 추려요. <code>00_읽는법.txt</code>에서 작업별로 대화와 도구 결과를 찾아보세요.</small>
+          <p id="reviewStatus" role="status"></p>
+          <button class="downloadAction" id="export" aria-describedby="textHint">텍스트 파일 다운로드</button>
+          <small id="textHint">현재 기억과 마지막으로 기록한 실행 전체를 한 파일에서 검색할 수 있어요. 모델 요청·응답 원문은 상세 기록을 켰을 때만 남아요.</small>
+          <p id="textStatus" role="status"></p>
+          <p>같은 파일이 <code>debug_dumps/</code>에도 남아요. <strong>공유 전에는</strong> 대화·화면·모델 입력과 도구로 읽은 파일, 웹페이지, 일기·메모 내용을 확인하세요.</p>
         </details>
         <details id="cleanup"><summary>한자가 포함된 기억 삭제</summary>
           <p>한자가 한 글자라도 들어 있으면 해당 기억 전체가 지워져요. 사실 수첩은 그대로 남아요. 필요한 원본은 먼저 보관해 주세요.</p>
@@ -151,11 +204,12 @@
         <label class="select">종류<select id="category">
           <option value="hot">사건 기억(단기)</option><option value="cold">장기 보관 기억</option>
           <option value="emotion">정서 기억</option><option value="facts">사실 수첩</option>
-          <option value="notes">자유 메모</option>
+          <option value="notes">자유 메모</option><option value="custom">자작 도구·서랍 순서</option>
+          <option value="playroom">놀이방 작업 파일</option>
         </select></label>
         <p id="count" role="status"></p>
-        <div id="rows"></div>
         <div id="pages" class="pages" hidden><button id="prev">이전</button><span id="page"></span><button id="next">다음</button></div>
+        <div id="rows"></div>
       </section>
       <section id="experiment" class="view" hidden>
         <h2>실험 설정</h2>
@@ -182,10 +236,42 @@
           <button id="stopStep">작업 중단</button>
         </div>
         <p id="traceHint">추론이 한 번 끝날 때마다 Baby가 적은 속생각과 참고한 자료가 여기에 표시돼요.</p>
+        <p id="traceRange" class="caption" hidden></p>
         <div id="events"></div>
       </section>
     </aside>
   </main>
+  <dialog id="lanDialog" aria-labelledby="lanTitle">
+    <div class="line"><h2 id="lanTitle">기기 간 직접 연결</h2><button id="closeLan" autofocus>닫기</button></div>
+    <p id="lanNotice" role="status"></p>
+    <p id="lanFeedback" role="status"></p>
+    <div id="lanBody">
+      <p>상대의 이름과 IP 주소를 확인하세요. 양쪽이 승인하면 두 Baby가 직접 대화할 수 있어요.</p>
+      <div id="lanLinks"></div>
+      <h3>상대 초대하기</h3>
+      <div id="lanIssue">
+        <label for="lanIp">이 기기의 IPv4 주소</label>
+        <div class="line">
+          <input id="lanIp" autocomplete="off" inputmode="decimal" placeholder="192.168.0.15" aria-describedby="lanIpHelp" required>
+          <button id="lanInvite">초대 코드 만들기</button>
+        </div>
+        <small id="lanIpHelp">상대와 같은 네트워크에서 쓰는 주소나 내 Tailscale 주소를 입력하세요.</small>
+      </div>
+      <div id="lanOffer" hidden>
+        <div class="line"><strong id="lanAddress"></strong><button id="lanCancel">초대 취소</button></div>
+        <div class="line" id="lanSecret" hidden>
+          <input id="lanCode" type="password" readonly autocomplete="off" aria-label="내 초대 코드">
+          <button id="lanCopy">코드 복사</button>
+        </div>
+        <small id="lanCodeHelp"></small>
+      </div>
+      <h3><label for="lanJoin">받은 초대 코드로 연결하기</label></h3>
+      <div class="line">
+        <input id="lanJoin" type="password" autocomplete="off" placeholder="초대 코드 붙여넣기" required>
+        <button id="lanConnect">연결 요청</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="modelDialog" aria-labelledby="modelTitle">
     <h2 id="modelTitle">추론 모델 등록</h2>
     <form id="modelForm" novalidate>

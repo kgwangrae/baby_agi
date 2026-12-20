@@ -9,12 +9,13 @@ import sys
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
 from app import LocalServer
-from interaction import single_runtime
+from interaction import Control, single_runtime
 from web import records
 from web.session import Session
 
@@ -69,6 +70,7 @@ class LocalAppTests(unittest.TestCase):
             change({"RECENT_ACTIVITY_SECONDS": -1})
             change({"MAX_REASONING_CALLS": 0})
             change({"MAX_REASONING_CALLS": 1.5})
+            change({"MAX_REASONING_CALLS": 25})
             change({"MAX_TURN_SECONDS": -5})
             change({"MAX_CALL_TOKENS": 4097})
             change({"CONTACT_PREFERENCE_IN_PROMPT": 0.5})
@@ -107,8 +109,21 @@ class LocalAppTests(unittest.TestCase):
             self.assertEqual(emotion.SIMILAR_EMOTION_COUNT, main.EmotionEngine.SIMILAR_EMOTION_COUNT)
             self.assertEqual(main.RuntimeState.load().settings, {})
             self.assertEqual((cortex.NUM_CTX, cortex.REQ_TIMEOUT, cortex.COMPRESS_TIMEOUT), (0, 300, 300))
-            self.assertEqual((cortex.RECENT_STEP_LIMIT, cortex.RECENT_ACTIVITY_SECONDS), (8, 300))
-            self.assertEqual((cortex.MAX_REASONING_CALLS, cortex.MAX_TURN_SECONDS, cortex.MAX_CALL_TOKENS), (12, 300, 2048))
+            self.assertEqual((cortex.RECENT_STEP_LIMIT, cortex.RECENT_ACTIVITY_SECONDS), (6, 300))
+            self.assertEqual((cortex.MAX_REASONING_CALLS, cortex.MAX_TURN_SECONDS, cortex.MAX_CALL_TOKENS), (24, 300, 2048))
+
+            # 새 간격으로 저장한 뒤에도 이전 설정으로 예약한 긴 대기가 남지 않게 한다.
+            state.clock.extra_seconds = 900
+            scheduler.record_digest(0, 1000)
+            scheduler.record_cold_review(0, 1000)
+            before = scheduler.digest_retry_at, scheduler.cold_retry_at
+            intervals = {"DIGEST_INTERVAL": 30, "COLD_REVIEW_INTERVAL": 60}
+            with patch.object(main.time, "monotonic", return_value=110):
+                with patch.object(main, "_write_runtime_state", side_effect=OSError("저장 실패")):
+                    change(intervals)
+                self.assertEqual((scheduler.digest_retry_at, scheduler.cold_retry_at), before)
+                change(intervals)
+                self.assertEqual((scheduler.digest_retry_at, scheduler.cold_retry_at), (1040, 1070))
 
     def test_only_sleeping_rest_uses_the_selected_speed(self):
         with patch.dict(sys.modules, {"emotion": Mock(), "memory": Mock()}):
@@ -123,8 +138,52 @@ class LocalAppTests(unittest.TestCase):
             scheduler.digest_retry_at = 150
             self.assertEqual(main._advance_rest(state, emotion, scheduler, 3, 103), 15)
             emotion.recover.assert_called_with(15)
-            self.assertEqual(scheduler.digest_retry_at, 138)
-            self.assertFalse(main._recent_activity_context(state, 103, "", limit=8, seconds=10, pending_tool={}))
+            self.assertEqual(scheduler.digest_retry_at - state.clock.now(103), 35)
+            self.assertEqual(state.recent_activity[0][0], 100)
+            self.assertFalse(main._recent_activity_context(
+                state, state.clock.now(103), "", limit=8, seconds=10, previous={},
+            ))
+            # 작업에 쓴 5초는 한 번만 흐른다. 배속을 낮춰도 이미 지난 시간은 변하지 않는다.
+            self.assertEqual(state.clock.now(108), 120)
+            scheduler.SLEEP_SPEED = 1
+            self.assertEqual(main._advance_rest(state, emotion, scheduler, 4, 112), 4)
+            self.assertEqual(state.clock.now(112), 124)
+
+    def test_manual_wake_reports_rest_since_restart_before_processing_the_dream(self):
+        self.session.action(dict(action="start", id="start", observe=False))
+        with self.main_with_memory() as main:
+            state = main.RuntimeState(eyes_enabled=False, settings={"SLEEP_SPEED": 20})
+            state.body_state.mark_sleeping("manual")
+            emotion = Mock(arousal=0., valence=0., mood=0.)
+            emotion.to_prompt_token.return_value = ""
+            clock, waits = [0.], []
+
+            def wait(seconds):
+                waits.append(seconds)
+                # 첫 판정이 늦어져도 두 번째 판정은 누적 휴식 30초에 맞춘다.
+                clock[0] += seconds + (.01 if len(waits) == 1 else 0)
+                if len(waits) >= 2:
+                    action = "wake" if len(waits) == 2 else "quit"
+                    self.session.action(dict(action=action, id=action))
+
+            def remember(*args):
+                state.body_state.arousal = .95
+
+            with (patch.dict("os.environ", AGI_OLLAMA_MODEL="test", AGI_ACTIVITY_LOG="off"),
+                  patch.object(main.RuntimeState, "load", return_value=state),
+                  patch.object(main, "EmotionEngine", return_value=emotion), patch.object(main, "MemoryManager"),
+                  patch.object(main.time, "monotonic", side_effect=lambda: clock[0]),
+                  patch.object(main.RestScheduler, "choose_activity", return_value="rest"),
+                  patch.object(self.session, "wait", side_effect=wait),
+                  patch.object(main, "_retain_dream_on_waking", side_effect=remember)):
+                main.main_loop(ui=self.session, eyes_enabled=False, interval_sec=15)
+            wake, = [e["value"] for e in self.session.snapshot(0)["events"] if e["kind"] == "wake"]
+            self.assertEqual((wake["source"], wake["resumed"]), ("manual", True))
+            self.assertAlmostEqual(waits[1], .74)
+            self.assertEqual((wake["idle_seconds"], wake["recovery_seconds"]), (1.5, 30))
+            self.assertEqual(wake["fatigue_added"], 0)
+            self.assertAlmostEqual(wake["start_fatigue"] - wake["fatigue_recovered"], wake["body"]["fatigue"], places=4)
+            self.assertNotEqual(wake["body"]["arousal"], .95)
 
     def start(self):
         self.session.action(dict(action="start", id="start", observe=False))
@@ -167,6 +226,30 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(self.session.get_and_clear(), "/화면 끄기")
         self.assertIsNone(self.session.get_and_clear())
 
+    def test_relayed_speaker_stays_with_the_message_through_history_reload(self):
+        self.start()
+        with self.main_with_memory() as main:
+            self.session.action(dict(action="send", id="one", speaker="다람", text="항구에 배가 왔어"))
+            self.session.action(dict(action="send", id="two", text="봤어?"))
+            message = self.session.get_and_clear()
+            self.session.report("user", message)
+            stimulus = main._collect_input(
+                SimpleNamespace(enabled=False), Mock(), main.RuntimeState(), self.session, message,
+            )
+            self.assertEqual(stimulus.message, "(다람) 항구에 배가 왔어")
+            event = self.session.snapshot(0)["events"][-1]
+            self.assertEqual((event["speaker"], event["channel"]), ("다람", "app"))
+            self.assertEqual(self.session.get_and_clear(), "봤어?")
+            self.assertEqual(self.session.input_speaker, "")
+            main._append_recent_context(
+                dad_message=stimulus.text, speaker=stimulus.speaker, baby_response="응", inner_monologue="",
+            )
+            history = main._load_recent_context()
+            self.assertIn(stimulus.message, main._format_recent_context(history))
+            reopened = Session()
+            reopened.report("history", history)
+            self.assertEqual(reopened.snapshot(0)["events"][-2]["speaker"], "다람")
+
     def test_cancel_only_applies_to_the_displayed_turn(self):
         self.start()
         for i in (1, 2):
@@ -180,6 +263,19 @@ class LocalAppTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.session.action(dict(action="cancel", id="late", turn=turn))
         self.assertFalse(self.session.interruption(autonomous=False))
+
+    def test_cancel_during_final_save_stops_playroom_before_queued_input(self):
+        self.start()
+        self.session.report("activity", "thought")
+        self.session.action(dict(action="cancel", id="stop", turn=self.session.turn))
+        self.session.action(dict(action="send", id="next", text="다음"))
+        self.session.report("state", dict(
+            eyes_enabled=False, body_state=dict(asleep=False, sleep_source=""), playroom=dict(tab_open=True),
+        ))
+        self.session.wait(0)
+        self.assertEqual(self.session.get_and_clear(), Control.stop_playroom)
+        self.assertEqual(self.session.get_and_clear(), "다음")
+        self.assertFalse(self.session.cancellation_requested())
 
     def test_snapshot_keeps_unread_result_until_next_publication(self):
         self.start()
@@ -206,6 +302,7 @@ class LocalAppTests(unittest.TestCase):
             cortex.process = Mock()
             cortex.process.return_value = SimpleNamespace(
                 status="truncated", error="cut short", error_notice="", prompt_tokens=1, generated_tokens=1, burden=None,
+                retryable=False,
             )
             main._run_reasoning_cycle(
                 eye=SimpleNamespace(enabled=False), emotion_net=emotion, hippocampus=memories,
@@ -231,6 +328,158 @@ class LocalAppTests(unittest.TestCase):
             import main
 
             yield main
+
+    def _cycle_with_responses(self, main, outputs, *, limit=24, recent=6, guide=1, cancel=False, selection=None,
+                              conversation=None):
+        state, events = main.RuntimeState(), []
+        engine = main.ReasoningEngine(body_state=state.body_state)
+        engine.MAX_REASONING_CALLS, engine.RECENT_STEP_LIMIT, engine.DRAWER_GUIDE = limit, recent, guide
+        emotion = Mock(arousal=0., mood=0., valence=0.)
+        emotion.evaluate.return_value = ("", 0., 0.)
+        memory = Mock()
+        memory.retrieve_memory.return_value = main.MemoryRetrieval()
+        replies = [out if isinstance(out, Exception) else
+                   BytesIO(json.dumps(dict(message=dict(content=json.dumps(out)))).encode()) for out in outputs]
+        with patch("urllib.request.urlopen", side_effect=replies) as send:
+            main._run_reasoning_cycle(
+                main.VisualObserver(enabled=False), emotion, memory, main.FactNotepad(), engine, state,
+                main.Stimulus("user", "확인"), report=lambda k, v: events.append((k, v)),
+                interruption=lambda: "input" if cancel and send.call_count else "", recent_selection=selection,
+                conversation=conversation,
+            )
+            prompts = [json.loads(call.kwargs["data"])["messages"][-1]["content"] for call in send.call_args_list]
+        return prompts, [v for k, v in events if k == "inference"], events
+
+    def test_browser_launch_failure_preserves_human_hint_outside_the_next_model_input(self):
+        api = Mock()
+        api.sync_playwright.return_value.start.side_effect = PermissionError("driver launch denied")
+        with self.main_with_memory() as main, patch.dict(sys.modules, {"playwright.sync_api": api}):
+            prompts, _, events = self._cycle_with_responses(main, [
+                dict(thought="첫 화면 확인", tool=dict(name="browser", args=dict(action="home"))),
+                dict(thought="실행 실패", response=""),
+            ])
+        tool, = [v for k, v in events if k == "tool"]
+        self.assertEqual((tool["status"], tool["usage"]["web_requests"]), ("error", 0))
+        self.assertIn("실행 권한", tool["usage"]["setup_hint"])
+        self.assertIn("Sandboxed startup failed", prompts[1])
+        self.assertNotIn("technical_logs", prompts[1])
+        self.assertNotIn("HTTP request attempts", prompts[1])
+
+    @staticmethod
+    def _http_failure(code=500, message="prediction aborted, token repeat limit reached", headers=None):
+        return HTTPError("http://localhost/api/chat", code, "error", headers or {},
+                         BytesIO(json.dumps({"error": message}).encode()))
+
+    def test_repeat_abort_reuses_a_confirmed_write_and_charges_both_attempts(self):
+        with self.main_with_memory() as main:
+            write = dict(name="write_file", args=dict(name="receipt.txt", text="42"))
+            prompts, steps, events = self._cycle_with_responses(main, [
+                dict(thought="저장", tool=write), self._http_failure(), dict(thought="확인", response="완료"),
+            ], limit=3)
+            self.assertEqual([v["status"] for k, v in events if k == "tool"], ["success"])
+            self.assertEqual(Path("playroom/receipt.txt").read_text(encoding="utf-8"), "42")
+            self.assertEqual(steps[1]["status"], "token_repeat")
+            self.assertEqual(steps[2]["retry_of"], 2)
+            self.assertEqual(steps[2]["finish_only_reason"], "budget")
+            self.assertTrue(prompts[2].endswith(steps[2]["decision_hint"]))
+            self.assertEqual(steps[2]["recent_steps"], steps[1]["recent_steps"])
+            self.assertEqual(steps[2]["remaining_tokens_before"], main.ReasoningEngine.MAX_CALL_TOKENS)
+            self.assertEqual(dict(events)["finish"]["calls"], 3)
+            self.assertEqual(dict(events)["finish"]["reason"], "answered")
+
+    def test_retry_uses_the_latest_due_observation_without_repeating_the_tool(self):
+        first, second = "항구에 배 한 척", "항구에 배 두 척"
+        with self.main_with_memory() as main:
+            for recent in (0, 6):
+                for due in (True, False):
+                    with (self.subTest(recent=recent, due=due),
+                          patch.object(main.Playroom, "due", side_effect=[True, due]),
+                          patch.object(main, "_sample_watch", side_effect=[first, second]) as watch):
+                        prompts, steps, events = self._cycle_with_responses(main, [
+                            dict(thought="계산", tool=dict(name="calculate_math", args=dict(expression="456*789"))),
+                            self._http_failure(), dict(thought="확인", response="봤어"),
+                        ], limit=3, recent=recent)
+                        self.assertEqual(steps[2]["retry_of"], 2)
+                        self.assertEqual(watch.call_count, 1 + int(due))
+                        self.assertEqual(steps[1]["observed"], first)
+                        self.assertEqual(steps[2]["observed"], second if due else first)
+                        self.assertEqual([v for k, v in events if k == "screen"], [first, second] if due else [first])
+                        self.assertIn(first, prompts[1])
+                        self.assertEqual(prompts[2].count(first), int(not due))
+                        self.assertEqual(prompts[2].count(second), int(due))
+                        self.assertEqual(prompts[2].count("359784"), 1)
+                        self.assertEqual(sum(k == "tool" for k, _ in events), 1)
+
+    def test_scheduled_observation_reaches_the_first_retry_and_uses_one_step(self):
+        with self.main_with_memory() as main:
+            for recent in (0, 6):
+                with (patch.object(main, "_load_recent_context", return_value=[]),
+                      patch.object(main.Playroom, "due", side_effect=[True, False]),
+                      patch.object(main, "_sample_watch", return_value="배 두 척")):
+                    prompts, steps, _ = self._cycle_with_responses(main, [
+                        self._http_failure(), dict(thought="다시 세자", continue_thinking=True),
+                        dict(thought="확인", response="두 척"),
+                    ], limit=3, recent=recent)
+                self.assertEqual([p.count("배 두 척") for p in prompts], [0, 1, int(bool(recent))])
+                self.assertEqual([s["recent_used"] for s in steps], [0, 0, min(1, recent)])
+
+    def test_screen_revocation_waiting_behind_a_message_blocks_only_monitor_capture(self):
+        with self.main_with_memory() as main:
+            state, ui, eye = main.RuntimeState(), main.InputQueue(), Mock(enabled=True)
+            ui._messages.extend([(Control.screen_off, "", ""), ("새 말", "", "")])
+            self.assertFalse(main._collect_input(eye, Mock(), state, ui, "첫 말").screen)
+            ui._messages.pop()
+            self.assertFalse(main._collect_input(eye, Mock(), state, ui, "첫 말").screen)
+            eye.summarize_display.assert_not_called()
+            room = state.playroom
+            room.watch, room.target = "file", dict(target="file", method="ocr")
+            with patch.object(main, "_sample_watch", return_value="파일 내용"):
+                self.assertEqual(main._collect_input(eye, Mock(), state, ui, "첫 말").screen, "파일 내용")
+
+    def test_turn_expiring_while_reading_chat_options_does_not_start_inference(self):
+        with self.main_with_memory() as main, patch.object(main.time, "monotonic", return_value=100.) as clock:
+            def slow_options():
+                clock.return_value += main.ReasoningEngine.MAX_TURN_SECONDS + 1
+                return {}
+
+            chat = Mock()
+            chat.chat_options.side_effect = slow_options
+            prompts, steps, events = self._cycle_with_responses(main, [], conversation=chat)
+        chat.chat_options.assert_called_once()
+        self.assertEqual((prompts, steps), ([], []))
+        self.assertNotIn("reasoning", dict(events))
+        self.assertEqual(dict(events)["finish"]["calls"], 0)
+        self.assertEqual(dict(events)["finish"]["reason"], "time_limit")
+
+    def test_retry_never_overrides_stop_or_repeats_an_unrelated_failure(self):
+        with self.main_with_memory() as main, patch("main.time.sleep") as sleep:
+            fail = self._http_failure
+            for outputs, limit, cancel, count, reason in (
+                ([fail(), fail()], 24, False, 2, "token_repeat"),
+                ([fail()], 1, False, 1, "token_repeat"),
+                ([fail()], 24, True, 1, "interrupted"),
+                ([fail(500, "out of memory")], 24, False, 1, "error"),
+                ([fail(404)], 24, False, 1, "error"),
+                ([fail(503, "busy", {"Retry-After": "60"})], 24, False, 1, "overloaded"),
+                ([fail(503, "busy"), dict(thought="이제 됐다", response="확인")], 24, False, 2, "answered"),
+            ):
+                with self.subTest(reason=reason, limit=limit):
+                    prompts, steps, events = self._cycle_with_responses(main, outputs, limit=limit, cancel=cancel)
+                    self.assertEqual(len(prompts), count)
+                    self.assertEqual(dict(events)["finish"]["reason"], reason)
+                    self.assertEqual(sum("retry_of" in step for step in steps), count - 1)
+            sleep.assert_called_once_with(1.0)
+
+    def test_thought_repetition_uses_only_visible_steps_even_after_a_failed_attempt(self):
+        more = dict(thought="다시 생각하자", response="", continue_thinking=True)
+        with self.main_with_memory() as main:
+            for recent in (8, 1, 0):
+                prompts, steps, _ = self._cycle_with_responses(main, [
+                    self._http_failure(), more, more, dict(thought="끝", response="마침"),
+                ], recent=recent)
+                self.assertEqual(steps[-1].get("thought_repeats"), 2 if recent == 8 else None)
+                self.assertEqual(prompts[-1].count(more["thought"]), int(recent > 0))
+                self.assertEqual("decision_hint" in steps[-1], recent == 8)
 
     def test_response_timeout_records_which_limit_applied(self):
         with self.main_with_memory() as main:
@@ -365,6 +614,7 @@ class LocalAppTests(unittest.TestCase):
                     menu = json.loads(request.call_args.kwargs["data"])["messages"][0]["content"]
                     self.assertNotIn("write_fact", menu)
                     self.assertEqual("calculate_math" in menu, sleep == "auto")
+                    self.assertEqual(events["inference"]["sleep_tools"], "calculator" if sleep == "auto" else "manual")
                     self.assertEqual(events["tool"]["status"], status)
                     self.assertNotIn("옥상 서랍", pad.get_all())
                     self.assertNotIn("구름 위의 집", Path("runtime_state.json").read_text(encoding="utf-8"))
@@ -415,7 +665,7 @@ class LocalAppTests(unittest.TestCase):
             self.assertNotIn("위치", main.FactNotepad().facts)
             self.assertFalse(main.RuntimeState.load().pending_writes)
 
-    def test_failed_emotion_check_blocks_a_write_even_with_a_reason(self):
+    def test_failed_emotion_lookup_is_reported_separately_from_the_write(self):
         with self.main_with_memory() as main:
             emotion = Mock(arousal=0.0, mood=0.0, valence=0.0)
             emotion.to_prompt_token.return_value = ""
@@ -425,48 +675,38 @@ class LocalAppTests(unittest.TestCase):
             pad, engine, events = main.FactNotepad(), main.ReasoningEngine(), {}
             write = dict(name="write_fact", args=dict(key="위치", value="다락방"))
             replies = [dict(thought="위치를 잊기 전에 적어 두자", tool=write),
-                       dict(thought="저장이 막힌 걸 알려야겠다", response="기록하지 못했어요")]
+                       dict(thought="실행 결과를 확인했다", response="적어 뒀어요")]
             with patch.object(engine, "process", side_effect=[engine._parse_response(json.dumps(r)) for r in replies]):
                 main._run_reasoning_cycle(
                     SimpleNamespace(enabled=False), emotion, memories, pad, engine, main.RuntimeState(),
                     main.Stimulus("user", "적어 둬"), report=events.__setitem__,
                 )
-            self.assertEqual(events["tool"]["status"], "blocked")
-            self.assertNotIn("다락방", pad.get_all())
+            self.assertIn("정서 조회 실패", events["error"])
+            self.assertEqual(events["tool"]["status"], "success")
+            self.assertEqual(main.FactNotepad().facts["위치"], "다락방")
 
-    def test_direct_notepad_edit_keeps_the_source_without_copying_the_value_into_chat(self):
+    def test_slash_text_is_speech_and_only_app_controls_change_state(self):
         with self.main_with_memory() as main:
-
-            state = main.RuntimeState(previous_expected_emotions={"JOY": 0.2})
-            notepad = main.FactNotepad()
-
-            def send(message):
-                return main._handle_command(
-                    message, Mock(), Mock(), Mock(), notepad, state, refresh_model=Mock(), report=self.session.report,
-                )
-
-            self.assertFalse(send("아기 이름은 다람이야"))
-            with redirect_stdout(StringIO()) as output:
-                self.assertTrue(send("/사실 저장 아기 이름 = Robin!"))
-                self.assertTrue(send("/사실"))
-            self.assertNotIn("Robin", output.getvalue())
-            self.assertIn("Robin!", self.session.snapshot(0)["events"][-1]["value"])
-            with patch.object(notepad, "_save", side_effect=OSError("full")):
-                self.assertTrue(send("/facts set Baby name = Kim"))
-                self.assertIn("저장하지 못", self.session.snapshot(0)["events"][-1]["value"])
-            self.assertTrue(send("/사실 저장 아기 이름"))
-            self.assertTrue(send("/사실 저장 아기 이름 = 나루\n다음 대화"))
-            self.assertTrue(send("/사실 저장 아기 이름 = 나루漢"))
-            state.body_state.asleep = True
-            state.body_state.sleep_source = "manual"
-            self.assertTrue(send("/사실 저장 아기 이름 = 다람"))
-            self.assertEqual(main.FactNotepad().facts["아기 이름"], "Robin!")
-            self.assertEqual(state.previous_expected_emotions, {"JOY": 0.2})
-            turns = main._load_recent_context()
-            self.assertEqual(len(turns), 1)
-            self.assertIn("아기 이름", turns[0]["notice"])
-            self.assertNotIn("Robin", main._format_recent_context(turns))
-            self.assertFalse(turns[0]["baby"] or turns[0]["thought"])
+            self.start()
+            self.session.action(dict(action="send", id="1", text="/자자"))
+            self.session.action(dict(action="send", id="2", text="/사실 저장 아기 이름 = 다람"))
+            self.assertEqual(self.session.interruption(autonomous=False), "input")
+            self.assertFalse(self.session.snapshot(0)["pending_control"])
+            self.session.action(dict(action="sleep", id="3"))
+            self.session.action(dict(action="quit", id="4"))
+            emotion = Mock(arousal=0.0, valence=0.0, mood=0.0)
+            emotion.to_prompt_token.return_value = ""
+            with (
+                patch.dict("os.environ", AGI_OLLAMA_MODEL="test", AGI_ACTIVITY_LOG="off"),
+                patch.object(main, "EmotionEngine", return_value=emotion),
+                patch.object(main, "MemoryManager"),
+                patch.object(main, "_run_reasoning_cycle") as decide,
+            ):
+                main.main_loop(ui=self.session, eyes_enabled=False, interval_sec=0)
+            self.assertEqual([call.args[6].message for call in decide.call_args_list],
+                             ["/자자", "/사실 저장 아기 이름 = 다람"])
+            self.assertNotIn("아기 이름", main.FactNotepad().facts)
+            self.assertEqual(main.RuntimeState.load().body_state.sleep_source, "manual")
 
     def test_writes_never_replace_a_different_entry_after_text_cleanup(self):
         with self.main_with_memory() as main:
@@ -476,7 +716,6 @@ class LocalAppTests(unittest.TestCase):
             before = Path("facts.json").read_bytes()
             for key, value in (("가람北", "원"), ("가람", "원北"), ("가람<FACT>", "원")):
                 with self.subTest(key=key, value=value):
-                    main._save_user_fact(f"{key} = {value}", pad, main.BodyState(), Mock())
                     result = main._execute_requested_tool("write_fact", dict(key=key, value=value), pad)
                     self.assertEqual(result.status, "blocked")
                     self.assertEqual(Path("facts.json").read_bytes(), before)
@@ -493,21 +732,177 @@ class LocalAppTests(unittest.TestCase):
             self.assertEqual(result.status, "success")
             self.assertIn(note, main._read_diary_file("latest"))
 
+    def test_idle_drawer_and_manual_reach_the_next_decision_without_a_chat_message(self):
+        with self.main_with_memory() as main:
+            state = main.RuntimeState(eyes_enabled=False)
+            ui, eye = main.InputQueue(), main.VisualObserver(enabled=False)
+            memory, emotion = Mock(), Mock(arousal=0.0, mood=0.0, valence=0.0)
+            memory.sample_recall_seed.return_value = ("", [])
+            emotion.to_prompt_token.return_value = ""
+            emotion.evaluate.return_value = ("", 0.0, 0.0)
+            stimulus = main._collect_input(eye, memory, state, ui, "")
+            requests, events = [], []
+            actions = iter([
+                {"name": "drawer", "args": {"query": "곱하기"}},
+                {"name": "drawer", "args": {"id": "calculate_math"}},
+                {"name": "calculate_math", "args": {"expression": "12*9"}},
+                None,
+            ])
+
+            def respond(request, *, data, timeout):
+                requests.append(json.loads(data)["messages"])
+                reply = {"thought": "확인한다.", "tool": next(actions), "response": ""}
+                return BytesIO(json.dumps({"done": True, "message": {"content": json.dumps(reply)}}).encode())
+
+            with patch("urllib.request.urlopen", side_effect=respond):
+                main._run_reasoning_cycle(
+                    eye, emotion, memory, main.FactNotepad(), main.ReasoningEngine(), state, stimulus,
+                    report=lambda k, v: events.append((k, v)),
+                )
+            steps = [value for kind, value in events if kind == "inference"]
+            self.assertEqual([step.get("drawer_input") for step in steps], [None, "search", "manual", None])
+            self.assertEqual(steps[2]["drawer_items"], ["calculate_math"])
+            self.assertNotIn("calculate_math", str(requests[0]))
+            self.assertIn("[Thought]", requests[0][1]["content"])
+            self.assertIn("calculate_math", requests[1][1]["content"])
+            self.assertIn("expression", requests[2][1]["content"])
+            self.assertIn("108", requests[3][1]["content"])
+            self.assertEqual(main._load_recent_context(), [])
+
+    def test_drawer_search_shows_a_manual_call_without_executing_the_result(self):
+        with self.main_with_memory() as main:
+            memory, emotion = Mock(), Mock(arousal=0.0, mood=0.0, valence=0.0)
+            memory.retrieve_memory.return_value = main.MemoryRetrieval()
+            emotion.evaluate.return_value = ("", 0.0, 0.0)
+            engine = main.ReasoningEngine()
+            engine.MAX_REASONING_CALLS = 5
+            query = {"name": "drawer", "args": {"action": "list", "query": "python run"}}
+            requests, events = [], []
+
+            def respond(request, *, data, timeout):
+                system, prompt = json.loads(data)["messages"]
+                requests.append(prompt["content"])
+                if len(requests) == 3:
+                    # 검색 뒤 모델에 보여 준 예시가 실제로 설명서를 여는지 확인한다.
+                    call = prompt["content"].rsplit('"tool": ', 1)[-1]
+                    action = json.JSONDecoder().raw_decode(call)[0]
+                else:
+                    action = query if len(requests) < 5 else None
+                reply = {"thought": str(len(requests)), "tool": action, "response": "" if action else "확인"}
+                return BytesIO(json.dumps({"done": True, "message": {"content": json.dumps(reply)}}).encode())
+
+            with patch("urllib.request.urlopen", side_effect=respond), patch.dict(sys.modules, {"pydantic_monty": None}):
+                main._run_reasoning_cycle(
+                    main.VisualObserver(enabled=False), emotion, memory, main.FactNotepad(), engine,
+                    main.RuntimeState(), main.Stimulus("user", "도구 확인"), report=lambda k, v: events.append((k, v)),
+                )
+            steps = [v for k, v in events if k == "inference"]
+            self.assertNotIn("python_importable", steps[0])
+            self.assertFalse(steps[1]["python_importable"])
+            self.assertEqual(steps[2]["drawer_repeats"], 2)
+            self.assertEqual(steps[3]["drawer_input"], "manual")
+            self.assertEqual(steps[3]["drawer_items"], ["python"])
+            self.assertIn('"action": "detail"', steps[2]["decision_hint"])
+            self.assertTrue(requests[2].endswith(steps[2]["decision_hint"]))
+            self.assertEqual(steps[4]["finish_only_reason"], "budget")
+            self.assertNotIn("decision_hint", steps[4])
+            self.assertEqual(requests[4].count("python · 파이썬 실행"), 2)  # 목록 한 번과 설명서 한 번
+            self.assertEqual([v["name"] for k, v in events if k == "tool"], ["drawer"] * 4)
+
+    def test_drawer_reuses_a_visible_manual_and_counts_repeats_even_on_the_final_call(self):
+        search = dict(thought="찾기", tool=dict(name="drawer", args=dict(action="list", query="곱하기")))
+        manual = dict(thought="읽기", tool=dict(name="drawer", args=dict(action="detail", id="calculate_math")))
+        final = dict(thought="확인", response="끝")
+        with self.main_with_memory() as main:
+            prompts, steps, _ = self._cycle_with_responses(main, [manual, search, search, search, final], limit=5)
+            self.assertIn("Step 1", steps[2]["decision_hint"])
+            self.assertIn("One action left", steps[3]["decision_hint"])
+            self.assertEqual(steps[4]["drawer_repeats"], 3)
+            self.assertNotIn("decision_hint", steps[4])
+            _, steps, _ = self._cycle_with_responses(main, [search, final], guide=2)
+            self.assertNotIn('"action": "detail"', steps[1]["decision_hint"])
+
+    def test_repeated_observation_costs_a_look_but_does_not_force_another_thought(self):
+        with self.main_with_memory() as main:
+            state = main.RuntimeState(eyes_enabled=False)
+            room, trace = state.playroom, Mock()
+            eye = Mock(enabled=False)
+            views = iter([(b"A", "[OCR] port"), (b"B", "[OCR] port"), (b"B", "[OCR] ship")])
+
+            def observe(image, *, on_frame, **kwargs):
+                pixels, text = next(views)
+                on_frame(pixels)
+                return text
+
+            eye.observe.side_effect = observe
+            # 검색을 거부해도 앞서 열어 둔 탭은 유효하다.
+            tab = Mock(has_tab=True, seconds_to_limit=float("inf"), used_seconds=0.0)
+            with patch.object(room, "browser", tab) as browser:
+                browser.screenshot.return_value = b"frame"
+                room.observe(eye, "browser", method="ocr", repeat_seconds=10)
+                browser.run.side_effect = PermissionError
+                with self.assertRaises(PermissionError):
+                    room.execute("browser", {"action": "search", "value": "배"}, eye)
+                room.next_check = time.monotonic()
+                result = main._collect_input(eye, Mock(), state, main.InputQueue(), "", watch_only=True, trace=trace)
+                self.assertIsNone(result)
+                self.assertEqual(trace.call_args.args[1]["status"], "same_summary")
+                self.assertFalse(trace.call_args.args[1]["same_frame"])
+                self.assertEqual(trace.call_args.args[1]["interval"], 30)
+                room.next_check = time.monotonic()
+                result = main._collect_input(eye, Mock(), state, main.InputQueue(), "", watch_only=True, trace=trace)
+            self.assertTrue(trace.call_args.args[1]["same_frame"])
+            self.assertEqual(result.screen, "browser [OCR] ship")
+            self.assertFalse(room.due())
+
+    def test_conversation_can_join_or_interrupt_the_selected_view_without_a_second_capture(self):
+        with self.main_with_memory() as main:
+            state, ui, eye = main.RuntimeState(), Mock(input_speaker="가람"), Mock(enabled=True)
+            room = state.playroom
+            eye.observe.side_effect = ["port", "ship", "wave", "bird"]
+            with patch("play_files.image", return_value=b"image") as image:
+                room.observe(eye, "file", name="항구.png", method="ocr", region=[0, 0, .5, 1], repeat_seconds="auto")
+                self.assertFalse(room.due())
+                self.assertIn("항구.png", room.pace())
+                first = main._collect_input(eye, Mock(), state, ui, "뭐 보여?")
+                self.assertEqual((first.speaker, first.screen), ("가람", "file 항구.png ship"))
+                room.last_forwarded = first.screen
+
+                # 같은 대상을 30초마다 보는 것으로 바꿔도 간격 변경 자체는 화면을 읽지 않는다.
+                room.pace(repeat_seconds=30)
+                self.assertEqual(image.call_count, 2)
+                self.assertFalse(main._collect_input(eye, Mock(), state, ui, "그래?").screen)
+                room.next_check = time.monotonic()
+                during = main._collect_input(eye, Mock(), state, ui, "지금은?")
+                self.assertEqual(during.screen, "file 항구.png wave")
+                room.last_forwarded = during.screen
+
+                # 예약 관찰을 처리하는 도중에 들어온 말은 새로 읽은 장면과 함께 들어간다.
+                ui.should_interrupt_idle.side_effect = [False, True]
+                room.next_check = time.monotonic()
+                self.assertIsNone(main._collect_input(eye, Mock(), state, ui, "", watch_only=True))
+                joined = main._collect_input(eye, Mock(), state, ui, "새야?")
+                self.assertEqual(joined.screen, "file 항구.png bird")
+                self.assertEqual(image.call_count, 4)
+                self.assertEqual(eye.observe.call_args.kwargs["region"], [0, 0, .5, 1])
+                room.pace(watch="off")
+                self.assertFalse(main._collect_input(eye, Mock(), state, ui, "됐어").screen)
+                eye.summarize_display.assert_not_called()
+
     def test_unreadable_screen_does_not_replace_or_retrigger_last_observation(self):
         with self.main_with_memory() as main:
             eye = main.VisualObserver()
             state = main.RuntimeState(last_visual_summary="[OCR fallback] Visible text: 17¹")
             memories = Mock()
             memories.sample_recall_seed.return_value = ("", [])
-            ui = Mock()
-            ui.should_interrupt_idle.return_value = False
+            ui = main.InputQueue()
             with (
                 patch.object(eye, "capture_display", side_effect=[[], ["a"], ["a"], ["a"], ["b"]]),
                 patch.object(eye, "_load_model"),
                 patch.object(eye, "_get_screen_text", side_effect=[[], ["漢"], ["17¹"], ["171"]]),
             ):
                 inputs = [main._collect_input(eye, memories, state, ui, user_message="") for _ in range(5)]
-                self.assertEqual(inputs[:4], [None] * 4)
+                self.assertTrue(all(item.origin == "thought" and not item.screen for item in inputs[:4]))
                 self.assertEqual(inputs[4].screen, "[OCR fallback] Visible text: 171")
 
     def test_dream_without_a_new_memory_carries_the_cue_without_evaluating_it_again(self):
@@ -617,7 +1012,7 @@ class LocalAppTests(unittest.TestCase):
                         SimpleNamespace(enabled=False), emotion, memories, Mock(), engine, state,
                         main.Stimulus("user", "계산"), report=events.__setitem__,
                     )
-                self.assertFalse(process.call_args.kwargs["allow_continuation"])
+                self.assertEqual(process.call_args.kwargs["finish_only_reason"], reason)
                 self.assertEqual(events["tool"]["status"], "blocked")
                 self.assertFalse(any(call.kwargs.get("observation") for call in emotion.evaluate.call_args_list))
                 self.assertEqual(events["inference"]["finish_only_reason"], reason)
@@ -656,7 +1051,7 @@ class LocalAppTests(unittest.TestCase):
                             report=events.__setitem__,
                         )
                     process.assert_called_once()
-                    self.assertEqual(process.call_args.kwargs["allow_continuation"], limit is None)
+                    self.assertEqual(process.call_args.kwargs["finish_only_reason"], limit or "")
                     self.assertEqual(events["finish"]["reason"], reason)
                     self.assertEqual(events["finish"]["finish_only_reason"], limit)
                     if interrupt:
@@ -699,7 +1094,7 @@ class LocalAppTests(unittest.TestCase):
                 main._store_interaction_memory(
                     memories, emotion_token="", current_arousal=0.4, valence=0.2, surprise=0.0,
                     memory_kind="episode", visual_summary="", user_message="확인",
-                    response_text="", tool_result_text="", inner_monologue="",
+                    response_text="", tool_results=[], inner_monologue="",
                     before_prediction=None, memory_target="user input", next_prediction=prediction,
                 )
                 saved = memories.store_memory.call_args.args[0]
@@ -778,6 +1173,13 @@ class LocalAppTests(unittest.TestCase):
             self.assertFalse(decision.kwargs["allow_learning"])
             self.assertEqual(main.RuntimeState.load().previous_expected_emotions, last)
 
+            # 반대로 먼저 말을 건 경우에는 그때의 예측을 다음 대화에 한 번 쓴다.
+            run(dict(thought="같이 보자", response="배 구경할래?", expect=first), visual="배가 왔다", message="")
+            state = main.RuntimeState.load()
+            self.assertEqual(state.previous_expected_emotions, first)
+            run(dict(thought="대답을 들었다", response="응", expect=second), message="좋아")
+            self.assertEqual(emotion.evaluate.call_args_list[-2].kwargs["expected_emotions"], first)
+
     def test_correction_at_end_survives_storage_and_recent_context_reload(self):
         with self.main_with_memory() as main:
 
@@ -785,19 +1187,28 @@ class LocalAppTests(unittest.TestCase):
             for size in (420, 3500):
                 message = "11월까지 천 원. " + ("가" if size == 420 else "…") * size + " 12월부터 원."
                 answer = "11월에는 " + "나" * size + " 12월에는 17원."
-                result = " | [TOOL SUCCESS #1] calculate_math: 17000"
+                tools = [
+                    main.ToolResult("calculate_math", {}, "success", "17000"),
+                    main.ToolResult("observe", {}, "success", "항구에 빨간 배"),
+                    main.ToolResult("read_note", {}, "success", "Note 1\n본문은 별도 보관"),
+                    main.ToolResult("browser", {"action": "close"}, "success", "Closed."),
+                ]
+                result = ' | [TOOL COMPLETED #4] browser({"action": "close"}): Closed.'
                 main._store_interaction_memory(
                     memories, emotion_token="", current_arousal=0.4, valence=0.2, surprise=0.0,
                     memory_kind="episode", visual_summary="표", user_message=message,
-                    response_text=answer, tool_result_text=result, inner_monologue="확인",
+                    response_text=answer, tool_results=tools, inner_monologue="확인",
                     before_prediction=None, memory_target="user input", next_prediction=None,
                 )
                 saved = memories.store_memory.call_args.args[0]
-                self.assertLessEqual(len(main.remove_forbidden_han(saved)), main.MemoryManager.MAX_MEMORY_CONTENT_CHARS)
+                self.assertLessEqual(len(saved), main.MemoryManager.MAX_MEMORY_CONTENT_CHARS)
                 self.assertTrue(saved.endswith(result))
+                self.assertIn("17000", saved)
+                self.assertNotIn("본문은 별도 보관", saved)
                 self.assertIn("12월부터 원.", saved)
                 self.assertIn("12월에는 17원.", saved)
                 if size == 420:
+                    self.assertIn("항구에 빨간 배", saved)
                     self.assertIn(message, saved)
                     self.assertIn(answer, saved)
                 else:
@@ -858,7 +1269,7 @@ class LocalAppTests(unittest.TestCase):
             self.session.action(dict(action="start", id="start", observe=False, omit_recent=[1]))
             self.session.report("state", dict(body_state={}, eyes_enabled=False))
             # 첫 질문 전에도 제외할 대화를 자율 회상이 먼저 읽고 단서로 넘기지 않아야 한다.
-            actions = iter(["/상태", "첫 질문", "다음 질문", None])
+            actions = iter(["첫 질문", "다음 질문", None])
 
             def advance(_):
                 text = next(actions)
@@ -876,6 +1287,9 @@ class LocalAppTests(unittest.TestCase):
                 requests.append(json.loads(data)["messages"][0]["content"])
                 answer = (dict(thought="요일이 맞는지 확인하자", response="", continue_thinking=True) if len(requests) == 2
                           else dict(thought="일정을 확인했다", response="확인"))
+                if len(requests) == 1:
+                    # 자율 발화의 생략 표시와 원래 공백이 겹쳐도 같은 이력으로 인식해야 한다.
+                    answer["response"] = "확인" + "가" * 127 + " " + "나" * 120
                 return BytesIO(json.dumps(dict(done=True, eval_count=10,
                     message=dict(content=json.dumps(answer)))).encode())
 
@@ -898,7 +1312,9 @@ class LocalAppTests(unittest.TestCase):
             self.assertEqual(calls[0]["omitted_recent"], [1])
             self.assertEqual(calls[1]["omitted_recent"], [1])
             self.assertEqual(calls[2]["omitted_recent"], [1])
-            self.assertEqual([c["recent_count"] for c in calls], [1, 1, 1, 3])
+            # 먼저 건넨 말은 남더라도 가려 둔 교정은 후속 판단까지 빠진다.
+            self.assertEqual([c["recent_count"] for c in calls], [1, 2, 2, 4])
+            self.assertIn("Baby: 확인", calls[1]["initial_context"]["recent"])
             self.assertNotIn("omitted_recent", calls[-1])
 
     def test_each_followup_publishes_its_actual_state_without_replaying_evaluation(self):
@@ -942,6 +1358,7 @@ class LocalAppTests(unittest.TestCase):
                     snapshot = self.session.snapshot(0)
                     first = next(e["value"] for e in snapshot["events"] if e["kind"] == "thought_assessment")
                     self.assertEqual(first["index"], 1)
+                    self.assertEqual(snapshot["state"]["inference_index"], first["index"])
                     self.assertEqual(snapshot["state"]["valence"], first["assessment"]["after"]["valence"])
                 return BytesIO(json.dumps(dict(done=True, eval_count=20,
                     message=dict(content=json.dumps(outputs[len(requests) - 1])))).encode())
@@ -966,6 +1383,7 @@ class LocalAppTests(unittest.TestCase):
             self.assertIn("Recent typing", requests[1]["messages"][0]["content"])
             self.assertFalse(self.session.interruption(autonomous=False))
             self.assertIn("단위: 천 원", requests[1]["messages"][0]["content"])
+            self.assertEqual(followup["facts"], "- 단위: 천 원")
             self.assertNotIn("initial_context", followup)
             self.assertEqual(inference["memories"][0]["original_text"], original)
             self.assertNotIn("Expect:", inference["memories"][0]["text"])
@@ -1007,7 +1425,8 @@ class LocalAppTests(unittest.TestCase):
                     main._run_reasoning_cycle(*args, main.Stimulus("user", "그 뒤는?"))
                 later = json.loads(send.call_args.kwargs["data"])["messages"][0]["content"]
                 self.assertNotIn("여섯 묶음", later)
-                self.assertNotIn("일단 합쳤어", later)
+                self.assertEqual(later.count("일단 합쳤어"), 1)
+                self.assertNotIn("[Recall] 주문서", later)
 
     def test_recent_steps_in_the_request_and_activity_match_across_origins(self):
         with self.main_with_memory() as main:
@@ -1036,19 +1455,23 @@ class LocalAppTests(unittest.TestCase):
                     )
                     messages = json.loads(send.call_args.kwargs["data"])["messages"]
                     prompt = "\n".join(m["content"] for m in messages)
-                    self.assertIn("목요일", prompt)
-                    self.assertNotIn(steps[0]["thought"], prompt)
+                    first = json.loads(send.call_args_list[0].kwargs["data"])["messages"]
+                    self.assertIn("목요일", "\n".join(m["content"] for m in first))
+                    self.assertNotIn("목요일", prompt)
+                    self.assertEqual(events["inference"]["earlier_steps_omitted"], 3)
+                    for item in steps[:-6]:
+                        self.assertNotIn(item["thought"], prompt)
                     sent = events["inference"]["recent_steps"]
-                    self.assertEqual([{k: v for k, v in row.items() if k != "time"} for row in sent], steps[1:])
+                    self.assertEqual([{k: v for k, v in row.items() if k != "time"} for row in sent], steps[-6:])
                     self.assertIn(f"[{stimulus.input_time}]", messages[-1]["content"])
                     for row in sent:
                         self.assertIn(f"Step {row['index']} [{row['time']}]", prompt)
-                    for item in steps[1:]:
+                    for item in steps[-6:]:
                         self.assertEqual(prompt.count(item["thought"]), 1)
 
     def test_recent_activity_and_current_steps_share_space_in_each_request(self):
         with self.main_with_memory() as main:
-            main._append_recent_context(dad_message="월요일", baby_response="확인", inner_monologue="")
+            recent = main.RecentSelection([{"dad": "월요일", "baby": "확인"}], ())
             engine, memories = main.ReasoningEngine(), Mock()
             memories.retrieve_memory.return_value = main.MemoryRetrieval()
             emotion = Mock(arousal=0.0, mood=0.0, valence=0.0)
@@ -1063,7 +1486,8 @@ class LocalAppTests(unittest.TestCase):
                 with self.subTest(limit=limit, seconds=seconds), patch("urllib.request.urlopen", side_effect=outputs) as send:
                     main._run_reasoning_cycle(
                         SimpleNamespace(enabled=False), emotion, memories, main.FactNotepad(), engine,
-                        state, main.Stimulus("user", "이어서"), report=lambda k, v: calls.append(v) if k == "inference" else None,
+                        state, main.Stimulus("user", "이어서"), recent_selection=recent,
+                        report=lambda k, v: calls.append(v) if k == "inference" else None,
                     )
                     prompts = ["\n".join(m["content"] for m in json.loads(c.kwargs["data"])["messages"])
                                for c in send.call_args_list]
@@ -1071,9 +1495,56 @@ class LocalAppTests(unittest.TestCase):
                     self.assertEqual([bool(c.get("initial_context", {}).get("activity") or c.get("earlier_activity"))
                                       for c in calls], visible)
                     for i, (prompt, call) in enumerate(zip(prompts, calls, strict=True)):
-                        self.assertIn("월요일", prompt)
+                        included = i + int(visible[i]) < limit
+                        self.assertEqual("월요일" in prompt, included)
+                        self.assertEqual(call["recent_count"], int(included))
                         self.assertEqual(prompt.count("항목"), min(limit, i))
                         self.assertEqual(len(call["recent_steps"]), min(limit, i))
+
+    def test_actions_and_speech_displace_exchanges_without_refilling_an_omitted_slot(self):
+        with self.main_with_memory() as main:
+            turns = [{"dad": f"과거{i}"} for i in range(1, 9)]
+            selection = main.RecentSelection(turns, (6,))
+            actions = [
+                dict(thought="곱을 구하자", tool=dict(name="calculate_math", args=dict(expression="137*6"))),
+                dict(thought="중간 안내", response="계산 중", continue_thinking=True),
+                dict(thought="계산 도구 찾기", tool=dict(name="drawer", args=dict(action="list"))),
+                dict(thought="배송료", tool=dict(name="calculate_math", args=dict(expression="21*2"))),
+                dict(thought="조건 검토", continue_thinking=True),
+                dict(thought="완료", response="끝"),
+            ]
+            for limit in (4, 6):
+                with self.subTest(limit=limit):
+                    prompts, steps, _ = self._cycle_with_responses(main, actions, recent=limit, selection=selection)
+                    self.assertEqual(len(steps), 6)
+                    self.assertEqual(steps[0]["recent_count"], limit - 1)
+                    self.assertEqual(steps[1]["recent_count"], limit - 2)
+                    self.assertNotIn("과거6", steps[0]["initial_context"]["recent"])
+                    self.assertNotIn(f"과거{8-limit}", steps[0]["initial_context"]["recent"])
+                    self.assertNotIn(f"과거{9-limit}", steps[1]["recent"])
+                    self.assertEqual(steps[-1]["recent_count"], int(limit == 6))
+                    self.assertIn("계산 중", prompts[-1])
+                    self.assertEqual("137*6" in prompts[-1], limit == 6)
+                    self.assertEqual("822" in prompts[-1], limit == 6)
+                    self.assertEqual(len(main._load_recent_context()), 8)
+
+    def test_expiry_mid_task_does_not_introduce_older_chat_into_the_next_prompt(self):
+        with self.main_with_memory() as main:
+            state = main.RuntimeState()
+            for i in (1, 2, 3):
+                state.recent_activity.append((10, dict(index=i, thought=f"작업{i}")))
+            stored = [{"dad": f"질문{i}"} for i in range(1, 9)]
+            recent = main.RecentSelection(stored, ())
+            for now, steps in [(309, []), (311, [(1, dict(time="10:00", thought="검토"))])]:
+                history = main._recent_context_for_prompt(
+                    state, recent, steps, None, limit=4, seconds=300, now=now, cue="", previous={}, view="", exclude=(),
+                )
+                self.assertEqual(len(history.activity), 3 if now == 309 else 0)
+                self.assertEqual(history.used, 4 if now == 309 else 2)
+                self.assertEqual(history.exchanges, 1)
+                self.assertIn("질문8", history.conversation)
+                self.assertNotIn("질문7", history.conversation)
+            self.assertEqual(len(stored), 8)
 
     def test_repeated_calculations_keep_their_place_and_cost_across_decisions(self):
         with self.main_with_memory() as main:
@@ -1101,23 +1572,37 @@ class LocalAppTests(unittest.TestCase):
                         main.Stimulus("user", "총액을 구해 줘"), report=lambda k, v: events.append((k, v)),
                     )
                     self.assertEqual(send.call_count, 6)
+                    self.assertEqual([v.get("calculation_repeats") for k, v in events if k == "inference"],
+                                     [None, None, 2, None, None, None])
                     self.assertEqual([v["result"] for k, v in events if k == "tool"], ["41"] * 3)
+                    results = [(k, v["requested_at_call"]) for k, v in events if k in ("tool", "recall")]
+                    points = [(v["after_inference"], v["inference_index"]) for k, v in events
+                              if k == "state" and "after_inference" in v]
+                    self.assertEqual(points, results)
+                    self.assertNotIn("inference_index", json.loads(main.RUNTIME_STATE_PATH.read_bytes()))
                     steps = [v for k, v in events if k == "inference"][-1]["recent_steps"]
-                    self.assertEqual([(r["index"], r.get("end_index")) for r in steps[:2]], [(1, 2), (3, None)])
                     action = json.loads(send.call_args.kwargs["data"])["messages"][-1]["content"]
+                    self.assertEqual(steps[-1]["lookup"]["status"], "empty")
+                    self.assertEqual(len(state.recent_activity), min(6, limit))
+                    if not limit:
+                        self.assertEqual([r["index"] for r in steps], [5])
+                        self.assertNotIn("17+24", action)
+                        self.assertNotIn("16+25", action)
+                        after = json.loads(send.call_args_list[2].kwargs["data"])["messages"][-1]["content"]
+                        self.assertEqual(after.count("17+24"), 1)
+                        self.assertNotIn("times in a row", after)
+                        continue
+                    self.assertEqual([(r["index"], r.get("end_index")) for r in steps[:2]], [(1, 2), (3, None)])
                     positions = [action.index(x) for x in ("총액", "Steps 1–2", "17+24", "16+25", "부록의 표")]
                     self.assertEqual(positions, sorted(positions))
                     self.assertEqual(action.count('completed: "41"'), 2)
-                    self.assertEqual(action.count("조건이 빠졌나"), int(limit > 0))
-                    self.assertEqual(steps[-1]["lookup"]["status"], "empty")
-                    self.assertEqual(len(state.recent_activity), min(6, limit))
-                    if limit:
-                        for slots, first in ((6, 1), (5, 2)):
-                            earlier = main._recent_activity_context(
-                                state, main.time.monotonic(), "", limit=slots, seconds=0, pending_tool={},
-                            )
-                            self.assertEqual(earlier[0]["index"], first)
-                            self.assertEqual(earlier[0].get("end_index", first), 2)
+                    self.assertEqual(action.count("조건이 빠졌나"), 1)
+                    for slots, first in ((6, 1), (5, 2)):
+                        earlier = main._recent_activity_context(
+                            state, main.time.monotonic(), "", limit=slots, seconds=0, previous={},
+                        )
+                        self.assertEqual(earlier[0]["index"], first)
+                        self.assertEqual(earlier[0].get("end_index", first), 2)
 
     def test_stopped_notice_does_not_replay_the_display_as_new_tool_results(self):
         with self.main_with_memory() as main:
@@ -1171,10 +1656,12 @@ class LocalAppTests(unittest.TestCase):
             calls = [e["value"] for e in events if e["kind"] == "inference"]
             ends = [e["value"] for e in events if e["kind"] == "finish"]
             self.assertEqual([c["index"] for c in calls], [*range(1, 12), 1, 2, 1, 2])
-            self.assertEqual([c["remaining_tokens_before"] for c in calls if c["index"] == 1], [12 * 2048] * 3)
+            limit = main.ReasoningEngine.MAX_REASONING_CALLS
+            tokens = limit * main.ReasoningEngine.MAX_CALL_TOKENS
+            self.assertEqual([c["remaining_tokens_before"] for c in calls if c["index"] == 1], [tokens] * 3)
             self.assertGreater(calls[11]["body_before"]["fatigue"], calls[0]["body_before"]["fatigue"])
             self.assertEqual([(e.get("interruption"), e["remaining_calls"]) for e in ends],
-                             [("input", 1), ("input", 10), (None, 10)])
+                             [("input", limit - 11), ("input", limit - 2), (None, limit - 2)])
             self.assertEqual([e["value"] for e in events if e["kind"] == "baby"], ["마지막 답"])
             self.assertEqual([e["value"] for e in events if e["kind"] == "user"], ["얼마야?", "아, 배송비는 무료야"])
             for messages in prompts[10:]:
@@ -1194,8 +1681,12 @@ class LocalAppTests(unittest.TestCase):
             engine = main.ReasoningEngine()
             engine.RECENT_STEP_LIMIT = 0  # 앞선 생각을 가려도 방금 받은 조회 결과까지 잃지 않는다.
             args = SimpleNamespace(enabled=False), emotion, memories, main.FactNotepad(), engine, state
+            record = ("[Memory ID: mem_order] [VIVID/threat: 20261210_003350] "
+                      "(Source: experience, Recency: now, Importance: SIGNIFICANT, Arousal: 0.63) "
+                      "[TRAUMA] What dad is looking at: | Context: 묶음마다 포장 "
+                      "| Expect: JOY=0.37, SAD=0.63, ANG=0.00 | Thought: 서운했다. | Spoke: 알았어요.")
             memories.retrieve_memory.side_effect = [
-                main.MemoryRetrieval([main.RetrievedMemory("mem_order", "묶음마다 포장")],
+                main.MemoryRetrieval([main.RetrievedMemory("mem_order", record)],
                                      current_interpretation="이후 합포장"),
                 main.MemoryRetrieval([main.RetrievedMemory("mem_order", "이후 합포장")]),
                 main.MemoryRetrieval([main.RetrievedMemory(f"mem_{i}", f"새 사건 {i}") for i in range(4)]),
@@ -1219,10 +1710,42 @@ class LocalAppTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in memories.retrieve_memory.call_args_list],
                              ["mem_order", "포장은?", "다시 알려 줘", "그 뒤는?"])
             prompts = [json.loads(call.kwargs["data"])["messages"][0]["content"] for call in send.call_args_list]
-            for text in ("묶음마다 포장", "이후 합포장"):
+            for text in ("묶음마다 포장", "이후 합포장", "SAD=0.63"):
                 self.assertEqual([prompt.count(text) for prompt in prompts], [0, 1, 1, 1, 0])
             self.assertEqual(prompts[2].count("새 사건 "), 3)
             self.assertNotIn("묶음마다 포장", Path("runtime_state.json").read_text(encoding="utf-8"))
+
+    def test_already_queued_message_limits_only_the_first_request_to_a_draft(self):
+        with self.main_with_memory() as main:
+            self.start()
+            memory, emotion = Mock(), Mock(arousal=0.0, mood=0.0, valence=0.0)
+            emotion.evaluate.return_value = ("", 0.0, 0.0)
+            memory.retrieve_memory.return_value = main.MemoryRetrieval()
+            eye, state = main.VisualObserver(enabled=True), main.RuntimeState()
+            args = eye, emotion, memory, main.FactNotepad(), main.ReasoningEngine(), state
+            for name in ("달", "별"):
+                self.session.action(dict(action="send", id=name, speaker=name, text="언제 볼까?"))
+            answers = [json.dumps(dict(thought="시간", response=t)) for t in ("한 시", "두 시")]
+            replies = [BytesIO(json.dumps(dict(message=dict(content=a))).encode()) for a in answers]
+            events = []
+            with patch("urllib.request.urlopen", side_effect=replies) as send, \
+                    patch.object(eye, "summarize_display", return_value="시간표") as capture:
+                for _ in replies:
+                    message = self.session.get_and_clear()
+                    stimulus = main._collect_input(eye, memory, state, self.session, message)
+                    main._run_reasoning_cycle(*args, stimulus, report=lambda k, v: events.append((k, v)),
+                                              interruption=lambda: self.session.interruption(autonomous=False))
+            first, second = [json.loads(c.kwargs["data"])["messages"][0]["content"] for c in send.call_args_list]
+            capture.assert_called_once()
+            self.assertNotIn("시간표", first)
+            self.assertIn("시간표", second)
+            self.assertIn("unsent draft", first)
+            self.assertNotIn("Budget including", first)
+            self.assertNotIn('"name":"drawer"', first)
+            self.assertIn('"name":"drawer"', second)
+            self.assertEqual(second.count("한 시"), 1)
+            self.assertEqual([v["finish_only_reason"] for k, v in events if k == "finish"], ["input", None])
+            self.assertEqual([v for k, v in events if k == "baby"], ["두 시"])
 
     def test_unspoken_answer_is_recent_context_only_for_new_speech(self):
         with self.main_with_memory() as main:
@@ -1232,7 +1755,8 @@ class LocalAppTests(unittest.TestCase):
             memories.retrieve_memory.return_value = main.MemoryRetrieval()
             engine = main.ReasoningEngine()
             for message, incoming, cancel in (("", "다음 질문", False), ("첫 질문", "다음 질문", False),
-                                              ("취소할 질문", "다음 질문", True), ("첫 질문", "/상태", False)):
+                                              ("취소할 질문", "다음 질문", True), ("첫 질문", "/상태", False),
+                                              ("첫 질문", Control.screen_off, False)):
                 with self.subTest(message=message, incoming=incoming, cancel=cancel):
                     state = main.RuntimeState()
                     self.session = Session()
@@ -1244,7 +1768,10 @@ class LocalAppTests(unittest.TestCase):
                         self.session.report("activity", "thought")
 
                     def reply(**kwargs):
-                        self.session.action(dict(action="send", id="next", text=incoming))
+                        if isinstance(incoming, Control):
+                            self.session.action(dict(action=incoming.name, id="next"))
+                        else:
+                            self.session.action(dict(action="send", id="next", text=incoming))
                         if cancel:
                             self.session.action(dict(action="cancel", id="stop", turn=self.session.turn))
                         return engine._parse_response('{"thought":"먼저 받은 질문에 답하자","response":"이전 발화"}')
@@ -1256,12 +1783,12 @@ class LocalAppTests(unittest.TestCase):
                             state, main.Stimulus("user", message) if message else main.Stimulus("recall", "[Recall] 기억"),
                             interruption=lambda: self.session.interruption(autonomous=not message), report=events.__setitem__,
                         )
-                    publish = incoming == "/상태"
+                    publish = isinstance(incoming, Control)
                     self.assertEqual(events["finish"]["reason"], "answered" if publish else "interrupted")
                     now = main.time.monotonic()
                     def recent(at):
                         return main._recent_activity_context(state, at, "", limit=engine.RECENT_STEP_LIMIT,
-                                                             seconds=engine.RECENT_ACTIVITY_SECONDS, pending_tool={})
+                                                             seconds=engine.RECENT_ACTIVITY_SECONDS, previous={})
 
                     activity = recent(now)
                     self.assertEqual([a["unsent_draft"] for a in activity if "unsent_draft" in a],
@@ -1401,6 +1928,8 @@ class LocalAppTests(unittest.TestCase):
             self.assertEqual(len(prompts), 5)
             self.assertEqual(prompts[1].count("mem_AB"), 1)
             self.assertEqual(events["recall"]["new_source_count"], 1)
+            self.assertEqual(events["recall"]["matches"][0]["text"], "부록 유지")
+            self.assertNotIn('"matches":', prompts[4])
             self.assertIn('"requested_at_call": 2', prompts[3])
             self.assertEqual(prompts[2].count("earlier unit"), 1)
             self.assertEqual(prompts[3].count("12월부터 원 단위"), 1)
@@ -1460,6 +1989,11 @@ class LocalAppTests(unittest.TestCase):
             self.assertEqual(run(write, cut), ("success", [None, None]))
             self.assertEqual(run(write, reply), ("blocked", [None, None]))
             self.assertEqual(diary.read_text(encoding="utf-8").count("소나기"), 2)
+            run(write, calc, cut)
+            receipt = ["write_diary_file (날씨): completed"]
+            # 저장 사실은 첫 판단에만 보충한다. 중복 검사 기록이 매번 모델의 답을 알려 주지 않는다.
+            self.assertEqual(run(calc, reply), ("success", [receipt, None]))
+            self.assertEqual(diary.read_text(encoding="utf-8").count("소나기"), 3)
 
     def test_notepad_without_databases_can_be_exported_before_start(self):
         with self.assertRaisesRegex(ValueError, "내보낼"):
@@ -1494,6 +2028,21 @@ class LocalAppTests(unittest.TestCase):
         Path("facts.json").write_text("{", encoding="utf-8")
         with self.assertRaises(ValueError):
             records.read_page("facts", 0)
+        Path("facts.json").write_text('{"나이": null}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "나이"):
+            records.read_page("facts", 0)
+
+    def test_incomplete_memory_read_is_not_an_empty_page_or_a_deletion_list(self):
+        collection = Mock()
+        collection.count.return_value = records.PAGE_SIZE + 1
+        collection.get.return_value = dict(ids=["a"], documents=["기록 漢"], metadatas=[{}])
+        with patch.object(records, "collection_for", return_value=collection):
+            self.assertEqual(records.read_page("cold", 1)["rows"][0]["text"], "기록 漢")
+            with self.assertRaises(ValueError):
+                records.read_page("cold", 0)
+            with self.assertRaises(ValueError):
+                records.cleanup_preview()
+            collection.delete.assert_not_called()
 
     def test_cleanup_requires_unchanged_review_and_verifies_deletion(self):
         with patch.dict(sys.modules, {"chromadb": Mock()}):
@@ -1501,6 +2050,7 @@ class LocalAppTests(unittest.TestCase):
 
             rows = {"a": "한글", "b": "한자 漢 포함"}
             collection = Mock()
+            collection.count.side_effect = lambda: len(rows)
 
             def get(ids=None, **kwargs):
                 keys = [key for key in rows if ids is None or key in ids]
@@ -1527,8 +2077,8 @@ class LocalAppTests(unittest.TestCase):
         import model_profiles
 
         self.start()
-        for i in range(2):
-            self.session.action(dict(action="send", id=str(i), text="/상태"))
+        for i, action in enumerate(("sleep", "wake")):
+            self.session.action(dict(action=action, id=str(i)))
         seen = []
         names = model_profiles.MODELS
 
@@ -1587,20 +2137,23 @@ class LocalAppTests(unittest.TestCase):
         reset = self.session.change_storage("runtime", self.session.state_version)
         self.assertEqual(reset["model_choices"], pending)
 
-    def test_screen_specific_model_choice_applies_between_turns_and_survives_restart(self):
+    def test_vision_specific_model_choice_applies_between_turns_and_survives_restart(self):
         import model_profiles
         from web import gguf
 
         tag = "baby-large:latest"
         seen = []
 
-        def run(session, commands, step):
-            # 명령을 하나 처리할 때마다 적용된 모델을 적는다. 첫 틈에 step을 하고 다음 틈에 끝낸다.
+        def run(session, actions, step):
+            # 버튼 요청을 하나 처리할 때마다 적용된 모델을 적는다. 첫 틈에 step을 하고 다음 틈에 끝낸다.
             steps = [step, lambda: session.action(dict(action="quit", id="end"))]
 
             def idle(_):
                 seen.append(session.state["model_info"].splitlines()[0])
                 steps.pop(0)()
+                if len(seen) < len(actions):
+                    # 실제 UI처럼 앞선 설정이 적용된 뒤에 다음 버튼을 누른다.
+                    session.action(dict(action=actions[len(seen)], id=str(len(seen))))
 
             def report(kind, value):
                 if kind == "model_done":
@@ -1609,8 +2162,8 @@ class LocalAppTests(unittest.TestCase):
 
             session.action(dict(action="start", id="start", observe=False))
             session.report("state", {"body_state": {}, "eyes_enabled": False})
-            for i, command in enumerate(commands):
-                session.action(dict(action="send", id=str(i), text=command))
+            if actions:
+                session.action(dict(action=actions[0], id="0"))
             with patch.object(session, "wait", side_effect=idle), patch.object(session, "report", side_effect=report):
                 main.main_loop(ui=session, eyes_enabled=False, interval_sec=0)
 
@@ -1632,28 +2185,29 @@ class LocalAppTests(unittest.TestCase):
                 patch.object(gguf, "request", return_value={"capabilities": ["completion"]}),
             ):
                 with patch.object(gguf, "register", return_value=tag):
-                    run(self.session, ["/상태", "/상태"], lambda: self.session.choose_model("off", stream=StringIO()))
+                    run(self.session, ["sleep", "wake"], lambda: self.session.choose_model("on", stream=StringIO()))
                 self.assertEqual(seen, [model_profiles.MODELS[7], tag])
                 self.assertIsNone(self.session.requested_model())
-                # 다시 실행하면 화면에서 고르지 않아도 저장한 선택으로 시작하고, 관찰을 켜면 그쪽 모델로 바꾼다.
+                # 다시 실행해도 선택은 유지한다. OCR 전용으로 바꾸면 다른 추론 모델을 쓴다.
                 restarted = Session()
-                self.assertEqual(restarted.model_choices, {"on": "", "off": tag})
-                self.assertIn("화면 관찰 끌 때 " + tag, restarted.snapshot(0)["saved_conditions"])
+                self.assertEqual(restarted.model_choices, {"on": tag, "off": ""})
+                self.assertIn("시각 모델 켤 때 " + tag, restarted.snapshot(0)["saved_conditions"])
                 del seen[:]
-                run(restarted, ["/상태", "/화면 켜기"], lambda: None)
+                run(restarted, ["screen_on", "screen_off"],
+                    lambda: restarted.action(dict(action="vision", ocr=True, id="ocr")))
                 self.assertEqual(seen, [tag, model_profiles.MODELS[7]])
-                self.assertIn("끄면 " + tag, restarted.state["model_info"])
-                self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": tag})
+                self.assertIn("켜면 " + tag, restarted.state["model_info"])
+                self.assertEqual(main.RuntimeState.load().model_choices, {"on": tag, "off": "", "vision": "ocr"})
 
                 # 작업을 마치기 전에 종료를 요청해도 이미 접수한 기본 모델 복귀는 반영한다.
                 final = Session()
 
                 def reset_then_quit():
-                    final.choose_model("off")
+                    final.choose_model("on")
                     final.action(dict(action="quit", id="quit"))
 
-                run(final, ["/상태"], reset_then_quit)
-                self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": ""})
+                run(final, ["screen_off"], reset_then_quit)
+                self.assertEqual(main.RuntimeState.load().model_choices, {"on": "", "off": "", "vision": "ocr"})
 
                 # 시작 전 선택을 저장하지 못했으면 적용 완료로 알리지 않는다.
                 failed = Session()
@@ -1661,10 +2215,10 @@ class LocalAppTests(unittest.TestCase):
                 with patch.object(main, "_write_runtime_state", side_effect=OSError()), self.assertRaises(OSError):
                     run(failed, [], lambda: None)
                 self.assertTrue(failed.model_pending)
-                self.assertEqual(Session().model_choices, {"on": "", "off": ""})
+                self.assertEqual(Session().model_choices, {"on": "", "off": "", "vision": "ocr"})
 
-    def test_app_commands_reach_the_main_loop_and_survive_restart(self):
-        # 모델과 DB만 대체하고 실제 명령 처리·상태 저장·다시 읽기를 거친다.
+    def test_app_controls_reach_the_main_loop_and_survive_restart(self):
+        # 모델과 DB만 대체하고 실제 버튼 처리·상태 저장·다시 읽기를 거친다.
         modules = {
             "emotion": SimpleNamespace(EmotionEngine=Mock()),
             "memory": SimpleNamespace(
@@ -1679,25 +2233,25 @@ class LocalAppTests(unittest.TestCase):
             engine.arousal = engine.valence = engine.mood = 0.0
             engine.to_prompt_token.return_value = ""
             self.start()
-            for i, command in enumerate(("/자자", "/화면 끄기", "/일어나", "/모델 확인")):
-                self.session.action(dict(action="send", id=str(i), text=command))
+            for i, action in enumerate(("sleep", "screen_off", "wake", "refresh_model")):
+                self.session.action(dict(action=action, id=str(i)))
             self.session.action(dict(action="quit", id="end"))
             import model_profiles
 
-            profile = model_profiles.Profile("Mac", 7, 14)
+            profile = model_profiles.Profile("Mac", 14, 32)
 
-            # 첫 화면 중지 때는 7B만 있고, 실행 중 14B를 설치한 뒤 관찰을 꺼 둔 채 설치 목록을 다시 읽는다.
+            # 화면을 끄는 것만으로 모델을 바꾸지 않는다. 설치 확인을 눌러 14B를 적용한다.
             def installed(*sizes):
                 models = [{"name": model_profiles.MODELS[size]} for size in sizes]
                 return BytesIO(json.dumps({"models": models}).encode())
 
-            listings = [installed(7), installed(7), installed(7, 14)]
+            listings = [installed(7), installed(7, 14)]
 
             with patch.dict("os.environ", AGI_OLLAMA_MODEL="", AGI_OLLAMA_CHAT_URL=model_profiles.CHAT_URL), \
                     patch.object(model_profiles, "detect", return_value=profile), \
                     patch("urllib.request.urlopen", side_effect=listings) as request:
                 main.main_loop(ui=self.session, eyes_enabled=True, interval_sec=0)
-            self.assertEqual(request.call_count, 3)
+            self.assertEqual(request.call_count, 2)
             self.assertIn(model_profiles.MODELS[14], self.session.state["model_info"])
             self.assertIn("14B", self.session.state["model_label"])
             saved = main.RuntimeState.load()

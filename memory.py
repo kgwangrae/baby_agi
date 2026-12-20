@@ -17,7 +17,10 @@ from experiment import DEFAULTS
 from config import apply_model_cache_policy
 from model_loading import load_embedding_model
 from embedding_input import encode_search_inputs, episode_parts, search_input, without_prediction
-from tools import excerpt, has_forbidden_han, remove_forbidden_han, repair_forbidden_han_leaks, replace_state_file
+from tools import (
+    clean_record_text, excerpt, has_forbidden_han, normalize_model_punctuation, remove_forbidden_han,
+    repair_forbidden_han_leaks, replace_state_file,
+)
 
 apply_model_cache_policy()
 
@@ -224,6 +227,7 @@ class MemoryManager:
     ARCHIVE_THRESHOLD_BUFFER = 0.03  # 삭제와 장기기억 전환 문턱이 겹치지 않게 두는 최소 간격
 
     # --- 몸 상태 비용 계수 ---
+    AWAKE_RECALL_IN_PROMPT = DEFAULTS["AWAKE_RECALL_IN_PROMPT"]
     FLASHBACK_MEMORY_READ_EFFORT = DEFAULTS["FLASHBACK_MEMORY_READ_EFFORT"]  # 꿈/플래시백 샘플링은 얕은 무작위 찌르기에 가깝게 처리
     RECENT_MEMORY_READ_EFFORT = 0.25  # 최근 기억 훑기는 디버그/꿈 보조용이므로 낮은 비용
     RESTRUCTURE_SCAN_READ_EFFORT = 0.25  # 수면 중 정리 스캔은 외부 응답용 검색보다 낮은 비용
@@ -233,7 +237,6 @@ class MemoryManager:
     INITIAL_EPISODE_COUNT = DEFAULTS["INITIAL_EPISODE_COUNT"]
     RECALL_CONTEXT_LIMIT = 4  # 추가로 회상한 사건·일기를 합쳐 다음 판단에 보여 줄 최대 건수
     CANDIDATES_PER_TIER = 8  # 먼저 읽을 건수를 줄여도 최근·장기기억의 검색 범위는 보존한다.
-    RECENT_MEMORY_SCAN_LIMIT = 300  # 플래시백 및 대화 흐름 추적 시 훑어볼 최신 기억의 물리적 한계선
 
     # --- 기억 조회 관련 감정 영향도 ---
     RETRIEVAL_MIN_SIMILARITY = DEFAULTS["RETRIEVAL_MIN_SIMILARITY"]  # 실측 거리 분포에 맞춰 실험에서 조정합니다.
@@ -310,7 +313,7 @@ class MemoryManager:
         source: str = "experience",
         source_ids: list[str] | None = None,
     ) -> None:
-        clean_content = remove_forbidden_han(content).strip()
+        clean_content = clean_record_text(content)
         if not clean_content or self._is_empty_memory(clean_content):
             return
         clean_source = self._memory_source(clean_content, {"source": source})
@@ -371,7 +374,7 @@ class MemoryManager:
             *,
             detail: bool = False,
     ) -> MemoryRetrieval:
-        clean_query = remove_forbidden_han(query).strip()
+        clean_query = clean_record_text(query)
         if not clean_query:
             return MemoryRetrieval()
         if detail and re.fullmatch(r"mem_[0-9a-zA-Z_]{1,100}", clean_query):
@@ -426,16 +429,6 @@ class MemoryManager:
                                             "selected": list(memories), "ranking": selected_scores, "errors": errors})
         return MemoryRetrieval(list(memories.values()), errors)
 
-    def get_recent_memories(self, limit: int = 5) -> list[str]:
-        memories: list[tuple[str, str]] = []
-        memories.extend(self._recent_collection_items(self.hot_storage, limit, "HOT"))
-        memories.extend(self._recent_collection_items(self.cold_storage, limit, "COLD"))
-        memories.sort(key=lambda item: item[0], reverse=True)
-        recent_memories = [memory for _, memory in memories[:limit]]
-        if self.body_state is not None:
-            self.body_state.on_memory_read(len(recent_memories), effort=self.RECENT_MEMORY_READ_EFFORT)
-        return recent_memories
-
     def sample_recall_seed(self, thought_cue: str = "") -> tuple[str, list[str]]:
         """깨어 있을 때와 꿈에서 같은 방식으로 회상의 실마리를 고른다."""
         candidates: dict[str, tuple[str, dict]] = {}
@@ -452,7 +445,7 @@ class MemoryManager:
                 errors.append(f"{label}: {error}"[:240])
                 return fallback
 
-        clean_cue = remove_forbidden_han(thought_cue).strip()[:600]
+        clean_cue = clean_record_text(thought_cue)[:600]
         collections = [
             (collection, label, read(collection.count, f"{label} count", 0))
             for collection, label in ((self.hot_storage, "HOT"), (self.cold_storage, "COLD"))
@@ -483,7 +476,7 @@ class MemoryManager:
                     (related.get("ids") or [[]])[0], (related.get("documents") or [[]])[0],
                     (related.get("metadatas") or [[]])[0], (related.get("distances") or [[]])[0],
                 ):
-                    candidates[doc_id] = (remove_forbidden_han(document).strip(), metadata or {})
+                    candidates[doc_id] = (clean_record_text(document), metadata or {})
                     similarities[doc_id] = 1.0 / (1.0 + max(0.0, BodyState.coerce_float(distance, 1.0)))
                     related_count += 1
             random_window = window - related_count
@@ -499,7 +492,7 @@ class MemoryManager:
                 for doc_id, document, metadata in zip(
                     result.get("ids") or [], result.get("documents") or [], result.get("metadatas") or []
                 ):
-                    candidates[doc_id] = (remove_forbidden_han(document).strip(), metadata or {})
+                    candidates[doc_id] = (clean_record_text(document), metadata or {})
 
         if self.body_state is not None:
             self.body_state.on_memory_read(len(candidates), effort=self.FLASHBACK_MEMORY_READ_EFFORT)
@@ -566,7 +559,8 @@ class MemoryManager:
                 raise ValueError("장기기억 본문을 확인할 수 없어 원문을 유지했습니다.")
             self._finish_archive(archive_id, ids)
             if digest is not None:
-                digest.update(id=archive_id, source_ids=ids, archive_excerpt=excerpt(document, 260), resumed=True)
+                self._record_archive(digest, archive_id, ids, document, pending["metadatas"][0])
+                digest["resumed"] = True
             if self.trace is not None:
                 self.trace("memory_archived", {"id": archive_id, "source_ids": ids, "resumed": True})
             return len(ids)
@@ -957,7 +951,7 @@ class MemoryManager:
                 rows = self._chroma_call(lambda: collection.get(ids=[doc_id], include=["documents", "metadatas"]))
                 if not rows["ids"]:
                     continue
-                document = remove_forbidden_han(rows["documents"][0]).strip()
+                document = clean_record_text(rows["documents"][0])
                 if self._is_empty_memory(document):
                     continue
                 metadata = rows["metadatas"][0] or {}
@@ -1029,7 +1023,7 @@ class MemoryManager:
         memories: list[_MemoryCandidate] = []
         diagnostics = []
         for doc_id, document, metadata, distance in zip(ids[0], documents[0], metadatas[0], distances[0]):
-            clean_document = remove_forbidden_han(document).strip()
+            clean_document = clean_record_text(document)
             if self._is_empty_memory(clean_document):
                 continue
 
@@ -1092,6 +1086,7 @@ class MemoryManager:
             digest: dict | None = None,
     ) -> int:
         chunk: list[tuple[str, str, dict]] = []
+        originals: list[str] = []
         source = ""
         input_chars = 0
         # 한 기회에는 한 묶음만 처리합니다. 꿈을 직접 경험과 섞거나, 문맥 한도에서
@@ -1109,6 +1104,7 @@ class MemoryManager:
             if chunk and input_chars + fragment_chars > self.CONSOLIDATED_PREVIEW_CHARS:
                 continue
             chunk.append((candidate_id, clean_document, metadata))
+            originals.append(document)
             source = candidate_source
             input_chars += fragment_chars
             if len(chunk) >= self.ARCHIVE_CHUNK_SIZE:
@@ -1119,11 +1115,14 @@ class MemoryManager:
         ids = [candidate[0] for candidate in chunk]
         documents = [candidate[1] for candidate in chunk]
         metadatas = [candidate[2] for candidate in chunk]
+        input_order: list[int] = []
         if len(chunk) == 1:
             # 긴 원본 하나도 자르지 않고 옮깁니다. 압축할 상대가 없으면 모델 호출이 필요 없습니다.
             cold_ids, cold_documents, cold_metadatas = ids, documents, metadatas
         else:
-            document, metadata, doc_id = self._consolidate_memories(documents, metadatas, cortex, source_ids=ids)
+            document, metadata, doc_id = self._consolidate_memories(
+                documents, metadatas, cortex, source_ids=ids, input_order=input_order,
+            )
             if not document:
                 print(f"[System] Memory consolidation made no progress; preserved {len(ids)} hot memories.")
                 return 0
@@ -1153,11 +1152,43 @@ class MemoryManager:
         self._finish_archive(cold_ids[0], ids)
         # 요약을 받은 뒤에도 중단될 수 있어 실제 이동이 끝난 한 묶음만 화면에 보여 준다.
         if digest is not None:
-            digest.update(id=cold_ids[0], source_ids=ids, archive_excerpt=excerpt(cold_documents[0], 260))
+            self._record_archive(digest, cold_ids[0], ids, cold_documents[0], cold_metadatas[0])
+            if input_order:
+                digest["archive_sources"] = [
+                    self._archive_source(ids[i], originals[i], metadatas[i]) for i in input_order
+                ]
         if self.trace is not None:
             self.trace("memory_archived", {"id": cold_ids[0], "source_ids": ids,
                                            **prepared[0].metadata()})
         return len(ids)
+
+    @classmethod
+    def _record_archive(cls, digest: dict, archive_id: str, ids: list[str], document: str, metadata: dict) -> None:
+        digest.update(id=archive_id, source_ids=ids, archive_text=document)
+        if period := cls._record_period(document, metadata):
+            digest["archive_period"] = list(period)
+
+    @staticmethod
+    def _archive_source(doc_id: str, document: str, metadata: dict) -> dict:
+        """정리 당시 원문을 그대로 두고, 화자를 구분할 수 있는 사건만 나눠 보여 준다."""
+        source = {"id": doc_id, "time": metadata.get("time"), "text": document}
+        if not document.lstrip().startswith(("[EPISODE]", "[TRAUMA]")):
+            return source
+        if any(document.count(label) != 1 for label in (" | Context:", " | Expect:", " | Thought:", " | Spoke:")):
+            return source
+        parts = episode_parts(document)
+        if len(parts) != 5:
+            return source
+        context = parts[0][0].removeprefix("Context: ")
+        response = parts[2][0].removeprefix("Baby said: ")
+        thought = parts[3][0].removeprefix("Baby thought: ")
+        if context and context != "Silence" and not context.startswith("Self-directed action;"):
+            source["context"] = context
+        if thought:
+            source["thought"] = thought
+        if response and response != "(none)":
+            source["response"] = response
+        return source
 
     def _finish_archive(self, archive_id: str, ids: list[str]) -> None:
         if not isinstance(ids, list) or not ids or not all(isinstance(key, str) and key for key in ids):
@@ -1209,12 +1240,13 @@ class MemoryManager:
             cortex: Any,
             *,
             source_ids: list[str],
+            input_order: list[int] | None = None,
     ) -> tuple[str, dict, str]:
-        scored_fragments: list[tuple[float, str, str, dict]] = []
+        scored_fragments: list[tuple[float, str, str, int]] = []
         if not documents or len(documents) != len(metadatas) or len(documents) != len(source_ids):
             return "", {}, ""
 
-        for document, metadata in zip(documents, metadatas, strict=True):
+        for index, (document, metadata) in enumerate(zip(documents, metadatas, strict=True)):
             metadata = metadata or {}
             clean_document = repair_forbidden_han_leaks(
                 document.replace("[EPISODE]", "")
@@ -1239,10 +1271,13 @@ class MemoryManager:
 
             model_fragment = self._consolidation_fragment(clean_document, metadata)
 
-            scored_fragments.append((priority_score, model_fragment, clean_document, metadata))
+            scored_fragments.append((priority_score, model_fragment, clean_document, index))
 
         scored_fragments.sort(key=lambda item: item[0], reverse=True)
 
+        # 원본을 옮길 때 쓰는 ID 순서와 모델에 보낼 때의 우선순위는 다를 수 있다.
+        if input_order is not None:
+            input_order.extend(index for _, _, _, index in scored_fragments)
         model_input = " ".join(fragment for _, fragment, _, _ in scored_fragments).strip()
         fallback_text = " ".join(document for _, _, document, _ in scored_fragments).strip()
         if not model_input or len(model_input) > self.CONSOLIDATED_PREVIEW_CHARS:
@@ -1319,36 +1354,6 @@ class MemoryManager:
             })
 
         return consolidated_document, consolidated_metadata, self._archive_id(source_ids)
-
-    def _recent_collection_items(self, collection: Any, limit: int, label: str) -> list[tuple[str, str]]:
-        collection_count = self._chroma_call(collection.count, fallback=0)
-        if collection_count == 0:
-            return []
-
-        scan_limit = min(collection_count, max(limit * 4, limit), self.RECENT_MEMORY_SCAN_LIMIT)
-        offset = max(collection_count - scan_limit, 0)
-        data = self._chroma_call(
-            lambda: collection.get(limit=scan_limit, offset=offset, include=["documents", "metadatas"]),
-            fallback={},
-        )
-        documents = data.get("documents") or []
-        metadatas = data.get("metadatas") or []
-        items = []
-        for document, metadata in zip(documents, metadatas):
-            metadata = metadata or {}
-            clean_document = remove_forbidden_han(document).strip()
-            if self._is_empty_memory(clean_document):
-                continue
-            timestamp = metadata.get("time", "unknown") if metadata else "unknown"
-            arousal = self._read_metadata_number(metadata, "arousal", 0.0)
-            body_trace = self._format_body_trace(metadata)
-            source = self._memory_source(clean_document, metadata)
-            source_label = "dream hypothesis, not observed" if source == "dream" else source
-            items.append((
-                timestamp,
-                f"{timestamp} [{label}] Source={source_label}, ARO={arousal:.2f} {body_trace} {excerpt(clean_document, 400)}",
-            ))
-        return items
 
     @staticmethod
     def _memory_source(document: str, metadata: dict | None) -> str:
@@ -1439,7 +1444,8 @@ class MemoryManager:
     @staticmethod
     def _is_empty_memory(content: str) -> bool:
         # ‘N/A는 결측’ 같은 교정이나 실제 도구 결과까지 빈 기록으로 지우지 않는다.
-        text = re.sub(r"^\[(?:EPISODE|TRAUMA)\]\s*", "", content.strip(), flags=re.IGNORECASE)
+        text = normalize_model_punctuation(content.strip())
+        text = re.sub(r"^\[(?:EPISODE|TRAUMA)\]\s*", "", text, flags=re.IGNORECASE)
         return not text or all(
             re.fullmatch(r"context:\s*n/a|spoke:\s*n/a|ctx:\s*none", part.strip(), re.IGNORECASE)
             for part in text.split("|")

@@ -1,12 +1,17 @@
+from contextlib import chdir
 import io
 import json
 import os
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import model_profiles as profiles
+from body import BodyState
 from perception import VisualObserver
+from playroom import Playroom
 from reasoning import ReasoningEngine, Stimulus
 
 
@@ -20,18 +25,18 @@ class ModelProfileTests(unittest.TestCase):
             for gb, pair in [(16, (7, 7)), (24, (7, 14)), (32, (14, 14)), (36, (14, 32)), (48, (32, 32)), (64, (32, 32))]:
                 with patch.object(profiles, "_read", side_effect=["Apple M4 Pro", str(gb << 30)]):
                     p = profiles.detect()
-                    self.assertEqual((p.screen_on, p.screen_off, p.kind), (*pair, "apple"))
+                    self.assertEqual((p.vlm_on, p.vlm_off, p.kind), (*pair, "apple"))
         with patch("platform.system", return_value="Windows"):
             cards = "0, RTX 5070, 12227, GPU-a\n1, RTX 5090, 32607, GPU-b"
             with patch.object(profiles, "_read", return_value=cards):
                 for visible, pair in [("0", (7, 14)), ("1,0", (14, 32)), ("GPU-b", (14, 32)), ("-1", (7, 7))]:
                     os.environ["CUDA_VISIBLE_DEVICES"] = visible
                     p = profiles.detect()
-                    self.assertEqual((p.screen_on, p.screen_off), pair)
+                    self.assertEqual((p.vlm_on, p.vlm_off), pair)
                     # 추천 목록은 VRAM 크기와 상관없이 보이고, 고른 카드가 없으면 기본 모델만 남는다.
                     self.assertEqual(p.kind, "" if visible == "-1" else "nvidia")
             with patch.object(profiles, "_read", side_effect=FileNotFoundError):
-                self.assertEqual(profiles.detect().screen_off, 7)
+                self.assertEqual(profiles.detect().vlm_off, 7)
 
     def test_only_installed_sizes_within_limit_and_no_automatic_pull(self):
         p = profiles.Profile("test", 14, 32)
@@ -49,8 +54,8 @@ class ModelProfileTests(unittest.TestCase):
             self.assertIn("설치 필요", label)
         with patch("urllib.request.urlopen", side_effect=TimeoutError):
             self.assertEqual(profiles.select(p, False, "http://localhost")[0], profiles.MODELS[7])
-            for eyes, expected in [(False, 32), (True, 7)]:
-                name, label, _ = profiles.select(p, eyes, "http://localhost", current=profiles.MODELS[32])
+            for vlm_enabled, expected in [(False, 32), (True, 7)]:
+                name, label, _ = profiles.select(p, vlm_enabled, "http://localhost", current=profiles.MODELS[32])
                 self.assertEqual(name, profiles.MODELS[expected])
                 self.assertIn("설치 확인 실패", label)
 
@@ -92,7 +97,7 @@ class ModelProfileTests(unittest.TestCase):
 
     def test_switch_affects_both_chat_and_summary_and_releases_used_model(self):
         sent = []
-        summary = "화면을 다시 켠 뒤 앞의 대화를 요약했다."
+        summary = "시각 모델을 다시 켠 뒤 앞의 대화를 요약했다."
         installed = [profiles.MODELS[7]]
 
         def respond(request, data=None, timeout=None):
@@ -299,7 +304,7 @@ class ModelProfileTests(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0], ["ollama", "pull", profiles.MODELS[32]])
 
-    def test_screen_off_releases_vision_and_next_observation_can_reload_it(self):
+    def test_vlm_off_releases_vision_and_next_observation_can_reload_it(self):
         eye = VisualObserver()
         core, vlm = Mock(), Mock()
         vlm.load.side_effect = [(object(), object()), (object(), object())]
@@ -308,10 +313,169 @@ class ModelProfileTests(unittest.TestCase):
             eye._load_model()
             original = eye.model
             eye.disable()
+            self.assertIs(eye.model, original)
+            eye.set_ocr_only(True)
             self.assertIsNone(eye.model)
             self.assertIsNone(eye.processor)
             core.clear_cache.assert_called_once()
-            eye.enable()
+            eye.set_ocr_only(False)
             self.assertIsNone(eye.model)
             eye._load_model()
             self.assertIsNot(eye.model, original)
+
+    def test_failed_vision_and_ocr_fallback_each_cost_one_attempt(self):
+        body = BodyState()
+        eye = VisualObserver(body_state=body)
+        eye.trace = Mock()
+        eye.model = eye.processor = Mock()
+        vlm = Mock()
+        vlm.generate.side_effect = RuntimeError("generation failed")
+        with patch.dict(sys.modules, {"mlx_vlm": vlm}), patch.object(eye, "_load_model"), \
+                patch.object(eye, "_get_screen_text", return_value=["선착장"]):
+            self.assertIn("선착장", eye.generate_summary(["frame"]))
+            self.assertEqual(eye.generate_summary([]), eye.SCREEN_UNAVAILABLE_SUMMARY)
+        attempts = [event.args[1] for event in eye.trace.call_args_list]
+        self.assertEqual([(row["method"], row["success"]) for row in attempts], [("vlm", False), ("ocr", True)])
+        self.assertGreater(attempts[0]["fatigue_delta"], attempts[1]["fatigue_delta"])
+        self.assertAlmostEqual(body.fatigue, sum(row["fatigue_delta"] for row in attempts))
+
+    def test_rejected_observation_does_not_read_the_source_or_create_a_watch(self):
+        room, eye = Playroom(), VisualObserver(enabled=False)
+        room.set_ocr_only(eye, True)
+        with (patch.object(room.browser, "screenshot") as capture, patch("play_files.image") as read,
+              patch.object(eye, "capture_display") as monitor):
+            for target, args in (("screen", {}), ("browser", {}), ("file", {"name": "항구.png"})):
+                with self.subTest(target=target), self.assertRaises(PermissionError):
+                    room.observe(eye, target, method="vlm", repeat_seconds=30, **args)
+            with self.assertRaisesRegex(TypeError, "region"):
+                room.observe(eye, "browser", region=[.7, .7, .1, .1])
+            with self.assertRaisesRegex(TypeError, "focus"):
+                room.observe(eye, "file", name="항구.png", focus=2)
+            capture.assert_not_called()
+            read.assert_not_called()
+            monitor.assert_not_called()
+            self.assertFalse(room.target)
+
+    def test_watch_tracks_the_available_method_and_only_the_question_sent_to_vision(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("이미지 관찰에는 Pillow가 필요합니다.")
+        frame = io.BytesIO()
+        Image.new("RGB", (16, 8)).save(frame, format="PNG")
+        room, eye, vlm = Playroom(), VisualObserver(enabled=False), Mock()
+        vlm.load.side_effect = [OSError("missing"), (object(), Mock())]
+        vlm.generate.return_value.text = "배"
+        question = "어떤 배?" * 100
+        with patch.dict(sys.modules, {"mlx_vlm": vlm}), patch("perception.resolve_visual_model_path"), \
+                patch.object(eye, "_get_screen_text", return_value=["항구"]), \
+                patch("play_files.image", return_value=frame.getvalue()):
+            result = room.observe(eye, "file", name="항구.png", focus=question, repeat_seconds="auto")
+            self.assertIn("OCR fallback", result)
+            self.assertIn("failed to load", room.conditions(eye, "observe"))
+            self.assertNotIn("어떤 배", room.activity_status(eye))
+            self.assertFalse(room.set_ocr_only(eye, True))
+            self.assertIn("OCR only", room.execute("pace", {}, eye))
+            with self.assertRaisesRegex(PermissionError, "OCR"):
+                room.observe(eye, "browser", method="vlm", repeat_seconds=30)
+            self.assertIn("file 항구.png [OCR]", room.sample(eye)[0])
+            room.set_ocr_only(eye, False)
+            self.assertIn("vision model", room.conditions(eye, "observe"))
+            self.assertIn("[VLM]", room.sample(eye)[0])
+            sent = eye.processor.apply_chat_template.call_args.kwargs["conversation"][-1]["content"][-1]["text"]
+            self.assertTrue(sent.endswith(question[:eye.MAX_FOCUS_CHARS]))
+            self.assertIn(question[:eye.MAX_FOCUS_CHARS], room.activity_status(eye))
+            self.assertNotIn(question, room.activity_status(eye))
+            room.observe(eye, "file", name="항구.png", method="ocr", focus=question, repeat_seconds=30)
+            self.assertNotIn("어떤 배", room.activity_status(eye))
+            room.observe(eye, "file", name="항구.png", method="vlm", repeat_seconds=30)
+            self.assertTrue(room.set_ocr_only(eye, True))
+            self.assertFalse(room.target)
+            self.assertIn("stopped", room.activity_status(eye))
+
+    def test_desktop_images_are_removed_after_observation_even_if_ocr_fails(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("이미지 관찰에는 Pillow가 필요합니다.")
+        mss, pointer = MagicMock(), Mock()
+        pointer.position.return_value = (4, 4)
+        display = mss.MSS.return_value.__enter__.return_value
+        display.monitors = [None, dict(left=0, top=0, width=100, height=50)]
+        display.grab.return_value = Mock(width=100, height=50, bgra=bytes(100 * 50 * 4))
+        eye = VisualObserver()
+        eye.set_ocr_only(True)
+        sizes = {}
+        answers = iter([["123"], []])
+
+        def read(paths):
+            with Image.open(paths[0]) as image:
+                sizes[Path(paths[0])] = image.size
+            return next(answers)
+
+        quartz = Mock()
+        quartz.CGPreflightScreenCaptureAccess.side_effect = [False, False, True, True, True]
+        quartz.CGRequestScreenCaptureAccess.return_value = False
+        eye.capture_notice = Mock()
+        with TemporaryDirectory() as folder, chdir(folder), patch("sys.platform", "darwin"), \
+                patch.dict(sys.modules, mss=mss, pyautogui=pointer, Quartz=quartz), \
+                patch.object(eye, "_get_screen_text", side_effect=read):
+            for _ in range(2):
+                self.assertEqual(eye.summarize_display(), eye.SCREEN_UNAVAILABLE_SUMMARY)
+            eye.capture_notice.assert_called_once()
+            quartz.CGRequestScreenCaptureAccess.assert_called_once()
+            self.assertIn("last capture failed", Playroom().conditions(eye, "observe"))
+            pointer.position.return_value = (-50, 3)
+            self.assertEqual(eye.summarize_display(), eye.SCREEN_UNAVAILABLE_SUMMARY)
+            display.grab.assert_not_called()
+            pointer.position.return_value = (4, 4)
+            self.assertIn("123", eye.summarize_display())
+            self.assertFalse(eye.capture_failed)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                eye.observe(region=[0, 0, .25, 1])
+            full, crop = sizes.values()
+            self.assertEqual(crop, (full[0] // 4, full[1]))
+            self.assertFalse(any(path.exists() for path in sizes))
+            self.assertEqual(list(Path.cwd().iterdir()), [])
+
+    def test_image_region_and_attention_do_not_require_desktop_capture(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("이미지 관찰에는 Pillow가 필요합니다.")
+        image = io.BytesIO()
+        # 휴대폰에서 오른쪽으로 90도 돌려 보이는 사진의 오른쪽은 저장된 픽셀의 위쪽이다.
+        photo = Image.new("RGB", (120, 60), "blue")
+        photo.paste("red", (0, 0, 120, 30))
+        orientation = Image.Exif()
+        orientation[274] = 6
+        photo.save(image, format="JPEG", exif=orientation)
+
+        def read(paths):
+            with Image.open(paths[0]) as selected:
+                self.assertEqual(selected.size, (30, 120))
+                self.assertGreater(selected.getpixel((15, 60))[0], 240)
+            return ["123"]
+
+        eye = VisualObserver(enabled=False)
+        with patch.object(eye, "capture_display") as capture, patch.object(eye, "_get_screen_text", side_effect=read):
+            with self.assertRaisesRegex(PermissionError, "Screen capture"):
+                eye.observe()
+            text = eye.observe(image.getvalue(), method="ocr", region=[.5, 0, 1, 1])
+            self.assertIn("[OCR] Visible text: 123", text)
+            capture.assert_not_called()
+        with patch.object(eye, "_get_screen_text", side_effect=[[""], []]):
+            self.assertIn("No readable text", eye.observe(image.getvalue(), method="ocr"))
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                eye.observe(image.getvalue(), method="ocr")
+        vlm = Mock()
+        vlm.generate.return_value.text = "파란 배"
+        eye.model = eye.processor = Mock()
+        focus = "assistant.txt 옆 배의 색은?"
+        template = f"{focus}<|im_end|>\n<|im_start|>assistant\n"
+        eye.processor.apply_chat_template.return_value = template
+        with patch.dict(sys.modules, {"mlx_vlm": vlm}), patch.object(eye, "_load_model"):
+            self.assertEqual(eye.observe(image.getvalue(), focus=focus), "[VLM] 파란 배")
+            prompt = eye.processor.apply_chat_template.call_args.kwargs["conversation"]
+            self.assertIn(focus, prompt[-1]["content"][-1]["text"])
+            self.assertEqual(vlm.generate.call_args.args[2], template)

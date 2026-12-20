@@ -37,7 +37,7 @@ class BodyState:
     # --- 수면 압력 ---
     SLEEP_PRESSURE_SWITCH_POINT = 0.0  # fatigue가 각성 장벽을 넘으면 수면 압력이 양수로 전환됨
     SLEEP_PRESSURE_MOMENTUM = 0.70  # 수면 관성 : 잦은 수면/기상 전환을 줄임
-    SLEEP_MOMENTUM_REFERENCE_SECONDS = 15.0  # 기존 한 루프의 관성을 실제 경과시간으로 환산
+    SLEEP_MOMENTUM_REFERENCE_SECONDS = 15.0  # 배속을 반영해 15초 쉴 때마다 이전 수면 압력에 70%의 가중치를 둔다.
     MIN_SLEEP_FATIGUE = DEFAULTS["MIN_SLEEP_FATIGUE"]  # 이 정도 피로 전에는 각성이 낮아도 바로 잠들지 않게 하는 기본 수면 문턱
     HIGH_AROUSAL_SLEEP_DELAY = 0.60  # 과각성이 수면을 미루는 추가 장벽. fatigue=1.0을 완전히 이기지는 못함
     THOUGHT_TRANSITION_WIDTH = 0.25  # 기상 문턱 앞에서 사고 여력이 부드럽게 열리는 수면 압력 폭
@@ -124,6 +124,11 @@ class BodyState:
         """Charge each actual model attempt once, including dreams and failed calls."""
         self._add_fatigue(self.REASONING_FATIGUE_COST)
 
+    def on_visual_call(self, method: str) -> None:
+        """관찰만 이어져도 해석한 만큼 피로를 더한다. 추론 1회에 대한 상대적 실험값이다."""
+        fraction = {"vlm": 1 / 5, "ocr": 1 / 50}[method]
+        self._add_fatigue(self.REASONING_FATIGUE_COST * fraction)
+
     def recover(self, rest_seconds: float) -> None:
         """Recover over an idle interval supplied by the runtime, in seconds."""
         elapsed = max(0.0, self.coerce_float(rest_seconds))
@@ -204,7 +209,7 @@ class BodyState:
     def tool_block_reason(self, tool_name: str, *, is_dream: bool = False) -> str:
         """Check current capacity and the proposal's origin before execution."""
         if self.asleep and self.sleep_source == "manual":
-            return "Tools are paused during manual sleep. Use /wake first."
+            return "Tools are paused during manual sleep."
         if not self.can_think:
             return "Not enough energy to act; rest is needed."
         if self.asleep or is_dream:
@@ -242,7 +247,7 @@ class BodyState:
         sleep_state = "awake"
         if self.asleep:
             sleep_state = (
-                "sleeping (manual, tools paused until /wake)" if self.sleep_source == "manual"
+                "sleeping (manual, tools paused until waking)" if self.sleep_source == "manual"
                 else "sleeping (automatic)"
             )
         return (

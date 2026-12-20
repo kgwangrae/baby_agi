@@ -322,7 +322,7 @@ class LoadingIntegrationTests(unittest.TestCase):
             memory = load_module("memory")
         reports = {}
         for label, count, failure in (
-            ("empty", 0, ""), ("count", 0, "count"), ("related_empty", 2, ""),
+            ("empty", 0, ""), ("missing_document", 1, ""), ("count", 0, "count"), ("related_empty", 2, ""),
             ("query", 2, "query"), ("get", 1, "get"), ("embedding", 2, "embedding"),
         ):
             with self.subTest(label=label), patch.object(memory.MemoryManager, "CHROMA_RETRY_BASE_DELAY", 0):
@@ -336,6 +336,8 @@ class LoadingIntegrationTests(unittest.TestCase):
                 manager.hot_storage.get.return_value = {
                     "ids": ["mem_real"], "documents": ["실제 동물원"], "metadatas": [{"source": "experience"}],
                 }
+                if label == "missing_document":
+                    manager.hot_storage.get.return_value["documents"] = [None]
                 manager.encoder.encode.return_value.tolist.return_value = [1.0]
                 if failure:
                     operation = manager.encoder.encode if failure == "embedding" else getattr(manager.hot_storage, failure)
@@ -352,7 +354,11 @@ class LoadingIntegrationTests(unittest.TestCase):
                     self.assertEqual(operation.call_count, 1 if failure == "embedding" else manager.CHROMA_RETRY_COUNT)
                 self.assertEqual(report["cue_embedding_ready"], count > 1 and failure != "embedding")
                 self.assertEqual(manager.encoder.encode.call_count, int(count > 1))
-                if label in {"related_empty", "query", "embedding"}:
+                if label == "missing_document":
+                    self.assertEqual((seed, ids), ("", []))
+                    self.assertEqual(report["candidates"], [{"id": "mem_real", "excluded": "empty"}])
+                    body.on_memory_read.assert_called_once_with(1, effort=manager.FLASHBACK_MEMORY_READ_EFFORT)
+                elif label in {"related_empty", "query", "embedding"}:
                     manager.hot_storage.get.assert_called_once()
                     self.assertEqual(ids, ["mem_real"])
                     body.on_memory_read.assert_called_once_with(1, effort=manager.FLASHBACK_MEMORY_READ_EFFORT)
@@ -369,7 +375,7 @@ class LoadingIntegrationTests(unittest.TestCase):
         with patch.object(memory.MemoryManager, "_open_chroma_client"):
             manager = memory.MemoryManager(encoder=Mock())
         manager.hot_storage, manager.cold_storage = Mock(), Mock()
-        doc = "[EPISODE] Context: N/A는 결측입니다. | Spoke: N/A"
+        doc = "[EPISODE] Context： N/A는 ‘달１’의 결측입니다. ｜ Spoke： N/A"
         manager.store_memory(doc, "", 1.0)
         row = manager.hot_storage.add.call_args.kwargs
         self.assertEqual(row["documents"], [doc])
@@ -389,13 +395,20 @@ class LoadingIntegrationTests(unittest.TestCase):
             memory = load_module("memory")
         with patch.object(memory.MemoryManager, "_open_chroma_client"):
             manager = memory.MemoryManager(encoder=Mock())
-        candidates = [("a", "first episode", {}), ("b", "second episode", {})]
+        message = ("[EPISODE] Screen observation: 화면 | Context: (달) 오늘 놀자 | Expect: none"
+                   " | Thought: 내일은 어떨까 | Spoke: 그래 | Experience: 일기")
+        candidates = [
+            ("a", "first episode", {"time": "20261201_120000"}),
+            ("b", message, {"time": "20261202_120000", "surprise": 1.0}),
+        ]
 
         cortex = Mock()
-        cortex.compress_memories.return_value = "Context: N/A | Spoke: N/A"
-        self.assertEqual(manager._archive_hot_memories(candidates, cortex), 0)
-        manager.cold_storage.upsert.assert_not_called()
-        manager.hot_storage.delete.assert_not_called()
+        for empty in ("Context: N/A | Spoke: N/A", "Context： N/A ｜ Spoke： N/A"):
+            with self.subTest(empty=empty):
+                cortex.compress_memories.return_value = empty
+                self.assertEqual(manager._archive_hot_memories(candidates, cortex), 0)
+                manager.cold_storage.upsert.assert_not_called()
+                manager.hot_storage.delete.assert_not_called()
 
         for stage in ("compress", "embed", "store"):
             with self.subTest(stage=stage):
@@ -409,7 +422,8 @@ class LoadingIntegrationTests(unittest.TestCase):
                     return run
 
                 cortex = Mock()
-                cortex.compress_memories.side_effect = finish("compress", "summary")
+                summary = "앞부분 " * 40 + "친구보다 아빠와 노는 게 좋다." + " 뒷부분" * 40
+                cortex.compress_memories.side_effect = finish("compress", summary)
                 manager.encoder.encode.side_effect = finish("embed", Mock())
                 manager.cold_storage = Mock()
                 manager.hot_storage = Mock()
@@ -422,11 +436,19 @@ class LoadingIntegrationTests(unittest.TestCase):
                 if stage == "store":
                     self.assertEqual(moved, 2)
                     self.assertEqual(digest["source_ids"], ["a", "b"])
-                    self.assertIn("summary", digest["archive_excerpt"])
+                    self.assertEqual(digest["archive_text"], manager.cold_storage.upsert.call_args.kwargs["documents"][0])
+                    self.assertIn(summary, digest["archive_text"])
+                    prompt = cortex.compress_memories.call_args.args[0]
+                    self.assertLess(prompt.index("오늘 놀자"), prompt.index("first episode"))
+                    self.assertEqual(digest["archive_sources"], [
+                        {"id": "b", "time": "20261202_120000", "text": message,
+                         "context": "(달) 오늘 놀자", "thought": "내일은 어떨까", "response": "그래"},
+                        {"id": "a", "time": "20261201_120000", "text": "first episode"},
+                    ])
                     manager.hot_storage.delete.assert_called_once_with(ids=["a", "b"])
                 else:
                     self.assertEqual(moved, 0)
-                    self.assertNotIn("id", digest)
+                    self.assertEqual(digest, {})
                     manager.cold_storage.upsert.assert_not_called()
                     manager.hot_storage.delete.assert_not_called()
 
@@ -438,9 +460,11 @@ class LoadingIntegrationTests(unittest.TestCase):
         manager.hot_storage, manager.cold_storage = Mock(), Mock()
         cortex = Mock()
         cortex.compress_memories.return_value = "기준액은 1원으로 신고했다."
-        documents = ["기준액은 1億원이다.", "신고 단위는 원이다."]
+        documents = ["기준액은 1億원이다.", "(달１) 신고 단위는 원이다."]
         rows = [("a", documents[0], {}), ("b", documents[1], {})]
-        self.assertEqual(manager._archive_hot_memories(rows, cortex), 1)
+        digest = {}
+        self.assertEqual(manager._archive_hot_memories(rows, cortex, digest=digest), 1)
+        self.assertEqual(digest, {"id": "b", "source_ids": ["b"], "archive_text": documents[1]})
         manager.hot_storage.delete.assert_called_once_with(ids=["b"])
         self.assertEqual(manager.cold_storage.upsert.call_args.kwargs["documents"], documents[1:])
         # 사본에서 두 기록을 직접 지정했다면 한쪽만 빠진 채로 요약하지 않는다.
@@ -461,8 +485,10 @@ class LoadingIntegrationTests(unittest.TestCase):
         cortex = Mock()
         cortex.compress_memories.return_value = "단위 변경"
         manager.hot_storage.delete.side_effect = OSError("interrupted")
+        digest = {}
         with self.assertRaises(OSError):
-            manager._archive_hot_memories(rows, cortex)
+            manager._archive_hot_memories(rows, cortex, digest=digest)
+        self.assertEqual(digest, {})
         prompt = cortex.compress_memories.call_args.args[0]
         for _, _, metadata in rows:
             self.assertIn(metadata["time"], prompt)
@@ -480,7 +506,9 @@ class LoadingIntegrationTests(unittest.TestCase):
         self.assertTrue(digest["resumed"])
         self.assertEqual(digest["source_ids"], ["a", "b"])
         self.assertEqual(digest["id"], archive["ids"][0])
-        self.assertIn("단위 변경", digest["archive_excerpt"])
+        self.assertIn("단위 변경", digest["archive_text"])
+        self.assertEqual(digest["archive_period"], ["20261201_120000", "20261202_120000"])
+        self.assertNotIn("archive_sources", digest)
         manager.hot_storage.delete.assert_called_once_with(ids=["a", "b"])
         cortex.compress_memories.assert_called_once()
 
@@ -563,6 +591,7 @@ class LoadingIntegrationTests(unittest.TestCase):
             stubs[name] = types.ModuleType(name)
             for symbol in symbols:
                 setattr(stubs[name], symbol, Mock())
+        stubs["perception"].VisualObserver.UNAVAILABLE_SUMMARIES = ()
         with patch.dict(sys.modules, stubs):
             app = load_module("main")
 
@@ -574,13 +603,13 @@ class LoadingIntegrationTests(unittest.TestCase):
             patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "off"}),
             patch.object(app.RuntimeState, "load", return_value=app.RuntimeState()),
             patch.object(app, "_load_recent_context"),
-            patch.object(app, "_handle_command", return_value=True) as dispatch,
+            patch.object(app, "_run_reasoning_cycle") as dispatch,
             patch.object(app, "_write_runtime_state") as save_state,
             patch.object(sys, "stdout", io.StringIO()),
         ):
             app.main_loop(interval_sec=0, ui=ui)
         dispatch.assert_called_once()
-        self.assertEqual(dispatch.call_args.args[0], "마지막 입력")
+        self.assertEqual(app.Stimulus.call_args.args[1], "마지막 입력")
         ui.wait.assert_called_once_with(0)
         self.assertEqual(save_state.call_count, 2)
         ui.close.assert_called_once()

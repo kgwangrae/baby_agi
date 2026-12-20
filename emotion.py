@@ -11,7 +11,7 @@ from config import apply_model_cache_policy
 from experiment import DEFAULTS
 from model_loading import load_embedding_model
 from embedding_input import embedding_mode, emotion_view, stable_emotion_context
-from tools import emotion_scores, parse_emotion_prediction, remove_forbidden_han
+from tools import clean_record_text, emotion_scores, parse_emotion_prediction
 
 apply_model_cache_policy()
 
@@ -294,7 +294,7 @@ class EmotionEngine:
         retrieved_memory_context: str,
         observation: str = "",
     ) -> str:
-        return remove_forbidden_han(
+        return clean_record_text(
             " ".join(
                 part.strip()
                 for part in [

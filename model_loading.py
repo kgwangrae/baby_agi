@@ -105,9 +105,9 @@ def _load_embedding_model(
         return SentenceTransformer(model_name, **kwargs), manifest.parent
     except LocalEntryNotFoundError as error:
         raise RuntimeError(
-            f"Embedding model files are unavailable for '{EMBEDDING_MODEL_NAME}'. "
-            "상태 → 모델 파일 → 임베딩 준비에서 받거나 'python prepare_models.py embedding'을 실행하세요. "
-            f"Original error: {error}"
+            f"임베딩 모델 파일을 찾지 못했어요. {EMBEDDING_MODEL_NAME}\n"
+            "앱을 다시 열고 Baby를 시작하기 전에 ‘모델과 브라우저 준비 → 임베딩 준비’를 누르거나 "
+            "baby_agi 환경에서 'python prepare_models.py embedding'을 실행하세요."
         ) from error
 
 
@@ -156,9 +156,9 @@ def _resolve_visual_model_path(
         )
     except LocalEntryNotFoundError as error:
         raise RuntimeError(
-            f"Visual model files are unavailable for '{path}'. "
-            "상태 → 모델 파일 → 시각 모델 준비에서 받거나 'python prepare_models.py vision'을 실행하세요. "
-            f"Original error: {error}"
+            f"시각 모델 파일을 찾지 못했어요. {path}\n"
+            "앱을 다시 열고 Baby를 시작하기 전에 ‘모델과 브라우저 준비 → 시각 모델 준비’를 누르거나 "
+            "baby_agi 환경에서 'python prepare_models.py vision'을 실행하세요."
         ) from error
 
 

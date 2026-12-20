@@ -47,6 +47,14 @@ function loadSettings(values) {
   updateExamples();
 }
 function updateExamples() {
+  const speed = inputs.get("SLEEP_SPEED"), half = inputs.get("SLEEP_RECOVERY_HALF_LIFE");
+  if (speed && half) {
+    const n = speed.valueAsNumber;
+    const seconds = (half.valueAsNumber / n).toLocaleString("ko-KR", { maximumFractionDigits: 2 });
+    setText("hint-SLEEP_RECOVERY_HALF_LIFE", speed.validity.valid && half.validity.valid && n > 1
+      ? `입력한 ${n}배속으로 다른 활동 없이 약 ${seconds}초 쉬면 남은 피로가 절반이 됩니다.`
+      : specs.SLEEP_RECOVERY_HALF_LIFE.hint);
+  }
   const preference = inputs.get("CONTACT_PREFERENCE");
   if (preference) {
     const n = preferenceValue(preference), { min, max } = specs.CONTACT_PREFERENCE;
@@ -135,7 +143,7 @@ function buildSettings() {
       for (const speed of [1, 5, 20]) {
         const pick = node("button", speed + "배");
         pick.type = "button";
-        pick.onclick = () => { input.value = speed; settingControls(); };
+        pick.onclick = () => { input.value = speed; input.dispatchEvent(new Event("input", { bubbles: true })); };
         rates.append(pick);
       }
       row.append(rates);
@@ -171,25 +179,34 @@ function showOmissions() {
 }
 $("observe").onchange = $("recentTurns").onchange = showOmissions;
 $("recentExperiment").ontoggle = () => {
-  if ($("recentExperiment").open) $("setup").scrollIntoView({ block: "nearest" });
+  if ($("recentExperiment").open) $("recentExperiment").scrollIntoView({ block: "start" });
 };
 $("omitAll").onchange = () => {
   for (const input of $("recentTurns").querySelectorAll("input")) input.checked = $("omitAll").checked;
   showOmissions();
 };
-let recentPreview;
-function renderRecent(turns) {
-  // 다른 기억만 초기화했다면 선택을 유지한다. 문답이나 순서가 달라지면 다시 고른다.
+let recentPreview, recentStart;
+function renderRecent(turns, limit) {
+  // 문답이 그대로라면 한도가 바뀌어도 여전히 보이는 선택은 유지한다.
   const preview = JSON.stringify(turns);
-  if (preview === recentPreview) return showOmissions();
+  const start = Math.max(0, turns.length - limit);
+  if (preview === recentPreview && start === recentStart) return showOmissions();
+  const selected = preview === recentPreview ? omittedTurns() : [];
   recentPreview = preview;
-  $("recentExperiment").hidden = !turns.length;
-  $("omitAll").parentElement.hidden = turns.length < 2;
-  $("recentTurns").replaceChildren(...turns.map((turn, index) => {
+  recentStart = start;
+  const visible = turns.slice(start);
+  $("recentExperiment").hidden = !visible.length;
+  $("recentOff").hidden = !turns.length || limit !== 0;
+  setText("recentRange", start ? `저장된 ${turns.length}건 중 최근 ${visible.length}건을 참고할 수 있어요. ` : "");
+  $("omitAll").parentElement.hidden = visible.length < 2;
+  $("recentTurns").replaceChildren(...visible.map((turn, index) => {
+    const number = start + index + 1;
     const label = node("label"), input = node("input");
     input.type = "checkbox";
-    input.value = index + 1;
-    const text = [`${index + 1}번 · ${activityTime(turn.time, turn.reply_end || turn.reply_time)}`, turn.dad && "나 · " + turn.dad,
+    input.value = number;
+    input.checked = selected.includes(number);
+    const stamp = activityTime(turn.time, turn.reply_end || turn.reply_time);
+    const text = [`${number}번` + (stamp ? " · " + stamp : ""), turn.dad && (turn.speaker || "나") + " · " + turn.dad,
       turn.baby && "Baby · " + turn.baby, turn.notice, turn.thought && "속생각 · " + turn.thought];
     label.append(input, node("span", text.filter(Boolean).join("\n")));
     return label;
@@ -197,7 +214,7 @@ function renderRecent(turns) {
   showOmissions();
 }
 function renderSettings(data) {
-  if (data.recent) renderRecent(data.recent);
+  if (data.recent) renderRecent(data.recent, data.recent_limit);
   if (data.controls) specs = data.controls;
   const ready = Object.keys(specs).length > 0;
   $("settingsForm").hidden = !ready;
@@ -219,30 +236,6 @@ function renderSettings(data) {
   } else if (!sameSettings(baseSettings, appliedSettings)) {
     if (!editing || sameSettings(draftSettings(), appliedSettings)) loadSettings(appliedSettings);
   }
-  for (const key of inputs.keys()) {
-    const s = specs[key];
-    const range = s.min_nonzero ? `0 또는 ${s.min_nonzero}~${s.max}` : `${s.min}~${s.max}`;
-    const applied = settingText(key, settingValue(key, appliedSettings));
-    const summary = `적용 ${applied} · 기본 ${settingText(key, s.default)}`;
-    setText("now-" + key, s.fixed_hint ? `저장된 비중 ${applied}` : summary + (s.toggle ? "" : " · 범위 " + range));
-  }
-  for (const [name, section] of groups) {
-    const changed = Object.entries(specs).filter(([key, s]) =>
-      s.group === name && !s.fixed_hint && settingValue(key, appliedSettings) !== s.default).length;
-    const summary = section.querySelector("summary");
-    let label = changed ? `${name} · 기본값과 다른 항목 ${changed}개` : name;
-    if (name === specs.RECENT_STEP_LIMIT?.group && changed) {
-      const steps = settingValue("RECENT_STEP_LIMIT", appliedSettings);
-      const seconds = settingValue("RECENT_ACTIVITY_SECONDS", appliedSettings);
-      label = name + (steps ? ` · ${steps}단계 · ${seconds ? seconds + "초" : "시간 제한 없음"}` : " · 끔");
-    }
-    if (name === specs.CONTACT_PREFERENCE?.group) {
-      label = name + " · " + settingText("CONTACT_PREFERENCE", settingValue("CONTACT_PREFERENCE", appliedSettings));
-      if (appliedSettings.CONTACT_PREFERENCE_IN_PROMPT === 0) label += " · 가림";
-      if (appliedSettings.CHAT_PRESENCE_IN_PROMPT === 0) label += " · 대화창 상태 끔";
-    }
-    if (summary.textContent !== label) summary.textContent = label;
-  }
   const speed = settingValue("SLEEP_SPEED", appliedSettings);
   const asleep = data.state.body_state?.asleep;
   setText("speedNote", speed === 1 ? "" : asleep ? `수면 ${speed}배속` : `잠들면 ${speed}배속`);
@@ -255,6 +248,38 @@ function renderSettings(data) {
     logSignature = signature;
   }
 }
+function settingSummaries(draft) {
+  // 적용 대기 중인 값은 새로 접속한 탭의 입력값과 다를 수 있다.
+  const queued = current.pending_settings;
+  const changes = new Map(), edits = new Map();
+  for (const [key, s] of Object.entries(specs)) {
+    const range = s.min_nonzero ? `0 또는 ${s.min_nonzero}~${s.max}` : `${s.min}~${s.max}`;
+    const now = settingValue(key, appliedSettings), next = settingValue(key, queued || draft);
+    if (!s.fixed_hint && now !== s.default) changes.set(s.group, (changes.get(s.group) || 0) + 1);
+    if (!s.fixed_hint && now !== next) edits.set(s.group, (edits.get(s.group) || 0) + 1);
+    const applied = settingText(key, now);
+    const change = queued && now !== next ? ` → 적용 대기 ${settingText(key, next)}` : "";
+    const summary = `적용 ${applied}${change} · 기본 ${settingText(key, s.default)}`;
+    setText("now-" + key, s.fixed_hint ? `저장된 비중 ${applied}` : summary + (s.toggle ? "" : " · 범위 " + range));
+  }
+  for (const [name, section] of groups) {
+    const changed = changes.get(name);
+    const summary = section.querySelector("summary");
+    let label = changed ? `${name} · 기본값과 다른 항목 ${changed}개` : name;
+    if (name === specs.RECENT_STEP_LIMIT?.group && changed) {
+      const steps = settingValue("RECENT_STEP_LIMIT", appliedSettings);
+      const seconds = settingValue("RECENT_ACTIVITY_SECONDS", appliedSettings);
+      label = name + (steps ? ` · ${steps}건 · ${seconds ? seconds + "초" : "시간 제한 없음"}` : " · 끔");
+    }
+    if (name === specs.CONTACT_PREFERENCE?.group) {
+      label = name + " · " + settingText("CONTACT_PREFERENCE", settingValue("CONTACT_PREFERENCE", appliedSettings));
+      if (appliedSettings.CONTACT_PREFERENCE_IN_PROMPT === 0) label += " · 가림";
+      if (appliedSettings.CHAT_PRESENCE_IN_PROMPT === 0) label += " · 대화창 상태 끔";
+    }
+    if (edits.has(name)) label += ` · ${queued ? "적용 대기" : "수정 중"} ${edits.get(name)}개`;
+    if (summary.textContent !== label) summary.textContent = label;
+  }
+}
 function settingControls() {
   if (!inputs.size) return;
   const stale = !sameSettings(baseSettings, appliedSettings);
@@ -262,7 +287,9 @@ function settingControls() {
   $("fields").disabled = locked;
   $("defaults").disabled = locked;
   $("revert").disabled = locked;
-  const dirty = !sameSettings(draftSettings(), appliedSettings);
+  const draft = draftSettings();
+  settingSummaries(draft);
+  const dirty = !sameSettings(draft, appliedSettings);
   $("apply").disabled = locked || stale || !dirty;
   setText("settingsNote", current.settings_pending ? "진행 중인 작업이 끝나면 적용해요." :
     stale ? "다른 탭에서 값이 바뀌었어요. 적용값을 다시 불러온 뒤 수정해 주세요." :

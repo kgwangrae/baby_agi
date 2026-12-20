@@ -63,13 +63,24 @@ class ReasoningInputTests(unittest.TestCase):
             self.assertIn(phrase, request)
             messages.append(system)
         shared = os.path.commonprefix(messages)
-        for name in ("write_fact", "write_note", "search_notes", "read_note", "discard_note",
-                     "write_diary_file", "read_diary_file", "list_diary_files", "calculate_math", "recall_query"):
-            self.assertIn(name, shared)
+        self.assertIn('"name":"drawer"', shared)
+        self.assertIn("calculator", shared)
+        self.assertIn("recall_query", shared)
+        self.assertNotIn("write_note", shared)
         dream = self.request_payload(["잠결에 떠오른 장면"], stimulus=Stimulus("dream"))["messages"][0]["content"]
         self.assertIn("잠결에 떠오른 장면", dream)
         self.assertIn("calculate_math", dream)
         self.assertNotIn("write_note", dream)
+
+    def test_final_decision_gets_the_result_without_the_tool_manuals(self):
+        calculation = dict(name="calculate_math", status="success", result="128565")
+        with patch.object(ReasoningEngine, "DRAWER_GUIDE", 2):
+            rows = self.request_payload([], recent_steps=[self.tool_step(1, calculation)],
+                                        finish_only_reason="budget")["messages"]
+        prompt = "".join(row["content"] for row in rows)
+        self.assertEqual(prompt.count("128565"), 1)
+        self.assertIn("last decision", prompt)
+        self.assertNotIn("write_note", prompt)
 
     def test_temperament_is_optional_and_stays_out_of_consolidation_and_history(self):
         summary = ReasoningEngine(body_state=BodyState())._build_compress_system_prompt()
@@ -109,14 +120,53 @@ class ReasoningInputTests(unittest.TestCase):
         failed = dict(saved, status="unknown")
         self.assertEqual(ReasoningEngine.experience_for_prompt(failed)["args"], old)
 
+    def test_python_feedback_keeps_the_failing_code_without_repeating_the_input(self):
+        args = {"data": "입력 자료", "code": "print(int(data))"}
+        error = "Python error at line 1, column 7: ValueError"
+        attempt = dict(name="python", status="error", args=args, result=error + "\nSource line: " + args["code"])
+        failed = ReasoningEngine.experience_for_prompt(attempt)
+        self.assertEqual(failed["args"], {"code": args["code"]})
+        self.assertEqual(failed["result"], error)
+        self.assertEqual(attempt["args"]["data"], "입력 자료")
+        for name, target, body in [
+            ("python", {}, args),
+            ("python", {"id": "rows", "file": "목록.csv"}, {}),
+            ("edit_tool", {"id": "rows"}, {"code": "print(data)"}),
+            ("write_file", {"name": "목록.csv"}, {"text": "긴 내용"}),
+        ]:
+            with self.subTest(name=name, target=target):
+                result = dict(name=name, args={**target, **body}, status="success")
+                self.assertEqual(ReasoningEngine.experience_for_prompt(result)["args"], target)
+
+    def test_blocked_requests_identify_the_target_without_echoing_private_inputs(self):
+        private = "미전송 내용 7281"
+        requests = [
+            ("write_file", {"name": "비용.csv", "text": private}, "Choose a new file name."),
+            ("edit_tool", {"id": "rows", "code": private}, "File write budget exceeded."),
+            ("python", {"file": "표.csv", "code": private}, "Task interrupted."),
+            ("browser", {"action": "open", "value": private}, "Public web is disabled."),
+            ("browser", {"action": "search", "value": private}, "Public web is disabled."),
+            ("write_note", {"id": {"text": private}}, "Use a note id."),
+        ]
+        steps = [
+            self.tool_step(i, dict(name=name, args=args, status="blocked", result=reason))
+            for i, (name, args, reason) in enumerate(requests, 1)
+        ]
+        messages = self.request_payload([], recent_steps=steps)["messages"]
+        prompt = "\n".join(message["content"] for message in messages)
+        for target in ("비용.csv", '"rows"', "표.csv", '"action": "open"', '"action": "search"'):
+            self.assertEqual(prompt.count(target), 1)
+        self.assertIn("Choose a new file name.", prompt)
+        self.assertNotIn(private, prompt)
+        self.assertNotIn("input {}", prompt)
+
     def test_relationship_in_notes_reaches_prompt_without_a_fixed_parent(self):
         for relationship in ("엄마", "선생님"):
             payload = self.request_payload([], facts_context=f"- 호칭: {relationship}")
             prompt = "\n".join(row["content"] for row in payload["messages"])
             self.assertIn(f"- 호칭: {relationship}", prompt)
             self.assertNotRegex(prompt.lower(), r"\bdad\b|아빠")
-            self.assertIn("write_fact", prompt)
-            self.assertIn("write_diary_file", prompt)
+            self.assertIn("drawer", prompt)
 
     def test_general_recall_omits_only_the_recorded_prediction(self):
         header = (
@@ -406,6 +456,66 @@ class ReasoningInputTests(unittest.TestCase):
 
 
 class ReasoningOutputTests(unittest.TestCase):
+    def test_selected_tool_keeps_original_inputs_and_takes_precedence_over_recall(self):
+        engine = ReasoningEngine()
+        args = {"key": "단위", "value": "기준액 1億원 | 달１"}
+        payload = dict(thought="단위를 기록하자", recall_query="어제", continue_thinking=True,
+                       tool={"name": " Fact ", "args": args})
+        result = engine._parse_response(json.dumps(payload))
+        self.assertEqual(result.tool_request, ("write_fact", args, ""))
+        self.assertTrue(result.tool_requested)
+        self.assertFalse(result.recall_query or result.recall_error or result.continue_thinking)
+        for raw in ('{"thought":"검산","tool":"math | 3+5"}',
+                    "<THOUGHT>검산</THOUGHT><TOOL>math | 3+5</TOOL>",
+                    "THOUGHT: 검산\n<TOOL>math | 3+5</TOOL>"):
+            with self.subTest(raw=raw):
+                self.assertEqual(engine._parse_response(raw).tool_request, ("calculate_math", "3+5", ""))
+
+    def test_quoted_tools_never_select_an_action(self):
+        engine = ReasoningEngine()
+        quote = "<TOOL>write_fact | 이름=달</TOOL>"
+        for raw in (json.dumps(dict(thought="예시", response=quote, tool=None)),
+                    f"<THOUGHT>인용 {quote}</THOUGHT><RESPONSE>예시</RESPONSE>",
+                    f"<THOUGHT>예시</THOUGHT><RESPONSE>{quote}</RESPONSE>",
+                    f"THOUGHT: 예시\nRESPONSE: {quote}",
+                    f"THOUGHT: 예시 <RESPONSE>이렇게 써요</RESPONSE>{quote}"):
+            with self.subTest(raw=raw):
+                result = engine._parse_response(raw)
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(result.tool_request, ("", {}, ""))
+                self.assertFalse(result.tool_requested)
+        for tag in (quote + quote, quote[:-1], "<TOOL>math</TOOL>", quote + "</TOOL>",
+                    f"<RESPONSE>예시 {quote}</RESPONSE>{quote}",
+                    "<TOOL>math|1<RESPONSE>예시</RESPONSE>+2</TOOL>"):
+            result = engine._parse_response("<THOUGHT>확인</THOUGHT>" + tag)
+            self.assertEqual(result.status, "invalid")
+            self.assertFalse(result.tool_requested)
+
+    def test_misplaced_tool_inputs_are_blocked_and_cannot_redirect_speech(self):
+        engine = ReasoningEngine()
+        for fields in (dict(tool={"name": "browser"}, action="close"),
+                       dict(tool={"name": "read_diary", "date": "2026-12-01"}),
+                       dict(tool={"args": {"name": "browser"}})):
+            result = engine._parse_response(json.dumps(dict(thought="기록 확인", **fields)))
+            self.assertTrue(result.tool_requested)
+            self.assertTrue(result.tool_request.error)
+        for tool in ("null|별", {"name": "none", "args": {"to": "별"}}):
+            result = engine._parse_response(json.dumps(dict(thought="인사", response="안녕", tool=tool)))
+            self.assertTrue(result.unclear_address)
+            self.assertFalse(result.tool_requested)
+
+    def test_invalid_or_truncated_output_never_authorizes_a_complete_tool(self):
+        engine = ReasoningEngine()
+        raw = '{"thought":"검산","tool":{"name":"math","args":{"expression":"3+5"}}}'
+        for broken in (raw[:-1], raw[:-1] + ',"tool":null}', raw[:-1] + ',"continue_thinking":"true"}'):
+            self.assertEqual(engine._parse_response(broken).tool_request, ("", {}, ""))
+        for flags in (dict(done=False), dict(done=True, done_reason="length")):
+            reply = dict(flags, message={"content": raw})
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+                result = engine.process("", Stimulus("user", "계산해 줘"), [])
+            self.assertEqual(result.status, "truncated")
+            self.assertEqual(result.tool_request, ("", {}, ""))
+
     def test_each_decision_requires_a_reason_after_cleaning(self):
         engine = ReasoningEngine()
         for request in (
@@ -423,15 +533,42 @@ class ReasoningOutputTests(unittest.TestCase):
                 self.assertFalse(result.tool_requested or result.recall_query or result.continue_thinking)
                 self.assertFalse(result.response_text)
         reason = "마지막 식은 4가 되니 나눗셈으로 바꿔 보자."
-        result = engine._parse_response(json.dumps(dict(thought=reason, response="", continue_thinking=True)))
-        self.assertEqual((result.status, result.inner_monologue, result.continue_thinking), ("ok", reason, True))
+        for fields in ({"response": ""}, {}):
+            result = engine._parse_response(json.dumps(dict(thought=reason, continue_thinking=True, **fields)))
+            self.assertEqual((result.status, result.inner_monologue, result.continue_thinking), ("ok", reason, True))
+        typo = engine._parse_response(json.dumps(dict(thought=reason, reponse="네", continue_thinking=True)))
+        self.assertEqual(typo.status, "invalid")
+
+    def test_incomplete_unicode_is_rejected_before_speech_or_tool_execution(self):
+        engine = ReasoningEngine()
+        valid = r'{"thought":"인사","response":"반가워\ud83d\ude03","tool":null}'
+        self.assertEqual(engine._parse_response(valid).response_text, "반가워😃")
+        broken = valid.replace(r"\ude03", "")
+        tool = r'{"thought":"저장","tool":{"name":"write_note","args":{"text":"\udc00"}}}'
+        for line in (broken, broken[:-1], tool):
+            result = engine._parse_response(line)
+            self.assertEqual(result.status, "invalid")
+            self.assertFalse(result.tool_requested or result.response_text)
 
     def test_tool_result_quotation_is_preserved(self):
         engine = ReasoningEngine()
-        text = "오늘 보관함 표시는 자두 731"
+        text = ":) 오늘 보관함 표시는 자두 731\nif x:\n    print(x)  # 표시:"
         payload = json.dumps({"thought": "확인한 표시를 전하자", "response": text})
         reply = engine._parse_response(payload, has_result_feedback=True)
         self.assertEqual(reply.response_text, text)
+
+    def test_speech_keeps_words_and_marks_unsupported_units(self):
+        engine = ReasoningEngine()
+        text = "In fact, I found the tool you wanted."
+        for raw in (f"<THOUGHT>I checked</THOUGHT><RESPONSE>{text}</RESPONSE>",
+                    f"THOUGHT: I checked\nRESPONSE: {text}\nEXPECT: JOY:0 SAD:0 ANG:0"):
+            self.assertEqual(engine._parse_response(raw).response_text, text)
+        reply = engine._parse_response('{"thought":"금액","response":"기준은 1億원"}')
+        self.assertEqual(reply.response_text, "기준은 1[한자 생략]원")
+        reply = engine._parse_response('{"thought":"달１  파일에 1億원","response":"응"}')
+        self.assertEqual(reply.inner_monologue, "달１  파일에 1[한자 생략]원")
+        reply = engine._parse_response('{"thought":"文字。","tool":{"name":"write_fact"}}')
+        self.assertEqual(reply.status, "invalid")
 
     def test_only_explicit_complete_predictions_survive_parsing(self):
         engine = ReasoningEngine()
@@ -460,6 +597,15 @@ class ReasoningOutputTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
             self.assertEqual(engine.compress_memories("장부 기록", fallback_text="원본"), "")
 
+    def test_review_decisions_never_replace_the_records_being_summarized(self):
+        engine = ReasoningEngine()
+        for answer, decision in (("UNCHANGED。", "UNCHANGED"), ("ＵＳＥ＿ＯＲＩＧＩＮＡＬ", "USE_ORIGINAL")):
+            for perspective, expected in ((None, ""), ("현재", decision)):
+                reply = dict(done=True, message={"content": answer})
+                with (self.subTest(answer=answer, perspective=perspective),
+                      patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(reply).encode()))):
+                    self.assertEqual(engine.compress_memories("장부 기록", review_perspective=perspective), expected)
+
     def test_summary_never_drops_a_unit_to_make_text_valid(self):
         engine = ReasoningEngine()
         with patch("urllib.request.urlopen") as request:
@@ -469,6 +615,7 @@ class ReasoningOutputTests(unittest.TestCase):
             ("기준액은 1億원으로 고쳤다.", ""),
             ("기준액은 1억원으로 고쳤다.", "기준액은 1억원으로 고쳤다."),
             ("코드文件에 기준액을 남겼다.", "코드 파일에 기준액을 남겼다."),
+            ("‘달１’의 기록은 그대로다。", "‘달１’의 기록은 그대로다。"),
         ):
             reply = dict(done=True, message={"content": content})
             response = io.BytesIO(json.dumps(reply).encode())
@@ -493,6 +640,7 @@ class ReasoningOutputTests(unittest.TestCase):
         repaired = process(payload[:-1])
         self.assertEqual((repaired.status, repaired.response_text, repaired.inner_monologue), ("ok", "Seven.", ""))
         self.assertTrue(repaired.display_only)
+        self.assertEqual(repaired.tool_request, ("", {}, ""))
         self.assertEqual(repaired.prediction_issue, "recovered")
         self.assertIsNone(repaired.expected_emotions)
         dream = engine._parse_response(payload[:-1], allow_silence=True)

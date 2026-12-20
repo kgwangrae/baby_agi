@@ -8,7 +8,7 @@ import os
 import re
 from typing import Any, NamedTuple
 
-from tools import parse_emotion_prediction, remove_forbidden_han
+from tools import clean_record_text, parse_emotion_prediction
 
 
 def embedding_mode(*, emotion: bool = False) -> str:
@@ -323,4 +323,4 @@ def emotion_view(
             evidence = " ".join(text for text, _ in episode_parts(excerpt)[:3] if text.strip())
             if evidence:
                 parts.append((_field("Past memory", evidence), 1))
-    return compact_parts(encoder, [(remove_forbidden_han(text), weight) for text, weight in parts])
+    return compact_parts(encoder, [(clean_record_text(text), weight) for text, weight in parts])

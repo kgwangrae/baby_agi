@@ -1,6 +1,8 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const key = location.hash.slice(1);
+const updateHelp = "오른쪽 위에서 ‘종료’를 누르고 프로젝트 폴더에서 baby_agi 환경을 업데이트한 뒤 다시 실행하세요.\n"
+  + "macOS 터미널 · bash Baby.command update\nWindows Miniforge Prompt · Baby.cmd update";
 const phases = {
   ready: "시작 전",
   loading: "준비 중",
@@ -12,6 +14,7 @@ const phases = {
 const activities = {
   user: "메시지를 처리하고 있어요",
   thought: "혼자 생각하고 있어요",
+  observation: "선택한 대상을 다시 보고 있어요",
   digest: "기억을 정리하고 있어요",
   cold_review: "장기기억을 다시 정리하고 있어요",
 };
@@ -24,10 +27,25 @@ let current,
 let pendingSend = null;
 // 탭을 새로 열어도 작성 중인 글과 접수 여부가 불명확한 전송 번호를 함께 복구한다.
 const draftKey = "baby-" + key;
+// 시작 전 이 탭에서 거부한 권한만 기억한다. 새로고침이나 복원으로 다시 켜지지 않게 한다.
+const deniedAtStart = {};
+for (const id of ["observe", "publicWeb"]) {
+  const storageKey = draftKey + "-off-" + id;
+  try {
+    deniedAtStart[id] = sessionStorage.getItem(storageKey) === "1";
+  } catch { /* 탭 저장이 막혀 있으면 이 페이지 안에서만 유지한다. */ }
+  $(id).addEventListener("change", () => {
+    deniedAtStart[id] = !$(id).checked;
+    try {
+      if (deniedAtStart[id]) sessionStorage.setItem(storageKey, "1");
+      else sessionStorage.removeItem(storageKey);
+    } catch { /* 현재 화면에서 고른 값은 그대로 쓴다. */ }
+  });
+}
 function saveDraft() {
   try {
-    if (!$("message").value && !pendingSend) sessionStorage.removeItem(draftKey);
-    else sessionStorage.setItem(draftKey, JSON.stringify({ text: $("message").value, pendingSend }));
+    if (!$("message").value && !$("speaker").value && !pendingSend) sessionStorage.removeItem(draftKey);
+    else sessionStorage.setItem(draftKey, JSON.stringify({ text: $("message").value, speaker: $("speaker").value, pendingSend }));
   } catch {
     /* 브라우저가 탭 저장을 막아도 대화는 계속한다. */
   }
@@ -46,7 +64,17 @@ const labels = {
   thought: "속생각",
   kind: "종류",
   response: "응답",
+  source: "출처",
   source_ids: "출처 ID",
+  body_arousal: "몸의 각성 수준",
+  body_fatigue: "피로",
+  body_sleep_pressure: "수면 압력",
+  body_asleep: "수면 중",
+  current_weight: "검색한 기억을 뺀 입력의 비중",
+  embedding_mode: "검색용 벡터 생성 방식",
+  embedding_chunks: "검색용으로 나눈 구간 수",
+  reviewed_at: "마지막 검토 시각",
+  reviewed_through: "검토한 마지막 경험의 시각",
   source_excerpt: "기억 일부",
   tool_result: "도구 결과",
   name: "이름",
@@ -63,7 +91,7 @@ const labels = {
   valence: "유쾌도",
   arousal: "각성",
   fatigue: "피로",
-  surprise: "예측 오차",
+  surprise: "놀람",
   body_before_reasoning: "추론 전",
   body_after_reasoning: "추론 후",
   memory_id: "기억 ID",
@@ -115,7 +143,10 @@ function readButton(title, data, caption = "전체 보기") {
   return button;
 }
 $("closeReader").onclick = () => $("reader").close();
-$("reader").onclose = () => $("readerBody").replaceChildren();
+$("reader").onclose = () => {
+  // 그래프를 닫자마자 선택한 기록을 열면 이전 창의 close가 뒤늦게 도착한다.
+  if (!$("reader").open) $("readerBody").replaceChildren();
+};
 
 function isLong(data) {
   const text = typeof data === "string" ? data : JSON.stringify(data, null, 1) || "";
@@ -170,13 +201,13 @@ function warn(message) {
   setText("warning", message);
   $("warning").hidden = !message;
 }
-function dialog(title, text, action, callback, deleting = false) {
+function dialog(title, text, action, callback, { deleting = false, danger = deleting } = {}) {
   $("deleteCheck").hidden = !deleting;
   $("confirmation").value = "";
   $("confirm").disabled = deleting;
-  $("confirm").classList.toggle("danger", deleting);
+  $("confirm").classList.toggle("danger", danger);
   $("dialogTitle").textContent = title;
-  $("detail").textContent = text;
+  $("detail").replaceChildren(text);
   $("back").hidden = !callback;
   $("confirm").textContent = action;
   $("confirm").onclick = () => {
@@ -186,13 +217,6 @@ function dialog(title, text, action, callback, deleting = false) {
   $("dialog").showModal();
 }
 $("back").onclick = () => $("dialog").close();
-$("help").onclick = () =>
-  dialog(
-    "대화창에서 쓸 수 있는 명령어",
-    "/상태   몸과 정서 확인\n/기억   최근 기억 보기\n/사실   사실 수첩 보기\n/사실 저장 항목 = 내용   직접 저장하기 (같은 항목은 덮어써요)\n/자자 · /일어나   재우기 · 깨우기\n/화면 켜기 · /화면 끄기   관찰 설정\n\n탭을 닫아도 Baby는 계속 실행돼요. 끝낼 때는 종료를 눌러 주세요.",
-    "확인",
-  );
-
 // 좁은 창에서 상태를 보고 있으면 대화 높이가 0이 된다. 그동안은 읽던 위치를 유지한다.
 let following = true;
 function bottom() {
@@ -222,8 +246,18 @@ function controls() {
   $("start").disabled = !connected || busy || checkingModels || !!current?.installing;
   $("quit").disabled = !connected || busy || ["closed", "closing"].includes(current?.phase);
   $("stopStep").disabled = $("cancel").disabled = !active || current?.cancel;
-  $("message").readOnly = current?.phase !== "running";
+  $("stopPlayroom").disabled = !active;
+  $("pauseChat").disabled = !active;
+  if (current?.lan) {
+    const waiting = !active || current.chat.paused || current.lan.connecting || !!current.lan.invite || !!lanCodeId;
+    $("manageLan").disabled = $("lanCancel").disabled = $("lanCopy").disabled = !active;
+    $("lanIp").disabled = $("lanInvite").disabled = $("lanJoin").disabled = $("lanConnect").disabled = waiting;
+    $("lanLinks").inert = !active;
+  }
+  $("speaker").readOnly = $("message").readOnly = current?.phase !== "running";
   $("observe").disabled = busy;
+  $("publicWeb").disabled = busy || !current?.public_web;
+  $("chatSetup").inert = busy;
   $("recentExperiment").inert = busy;
   recordControls();
   storageControls();
@@ -231,10 +265,10 @@ function controls() {
   modelControls();
   $("refreshModel").hidden = current?.phase !== "running" || !current.state.automatic_model;
   $("refreshModel").disabled = modelsLocked() || !active || !!current?.activity || !!current?.pending.length;
-  for (const id of ["sleepBtn", "eyesBtn"]) {
-    $(id).hidden = current?.phase !== "running";
-    $(id).disabled = !active || !!current?.pending.length;
-  }
+  $("sleepBtn").hidden = $("eyesBtn").hidden = current?.phase !== "running";
+  $("sleepBtn").disabled = !active || !!current?.pending.length;
+  $("eyesBtn").disabled = !active || current.screen_pending === "screen_off"
+    || (!current.state.eyes_enabled && !current.screen_pending && !!current.pending.length);
 }
 function render(data) {
   if (current && data.version < current.version) return;
@@ -247,15 +281,20 @@ function render(data) {
   const { phase, state, pending } = data;
   const live = phase === "running",
     t = $("thread");
+  if (!initialized) {
+    $("chatLimit").value = data.chat_limit_default;
+    $("publicWeb").checked = data.public_web && !deniedAtStart.publicWeb;
+    if (!data.public_web) setText("webWarning", "config.py에서 공개 웹을 껐어요. 항구와 밤하늘은 볼 수 있어요.");
+  }
   if (!initialized || (storageChanged && observeChanged)) {
-    $("observe").checked = data.observe;
+    $("observe").checked = data.observe && !deniedAtStart.observe;
     initialized = true;
   }
   if (storageChanged) {
     if (revision) clearPreview();
     if (storageOptions) describeScope();
     invalidateRecords();
-    if (!$("memory").hidden) records(0, false);
+    if (!$("memory").hidden) records(0);
   }
   acknowledge(data.accepted);
   syncModels();
@@ -283,10 +322,12 @@ function render(data) {
     renderSettings(data);
   }
   const before = t.lastElementChild;
-  data.events.forEach(appendEvent);
-  if (data.events.length) syncTrendLink();
+  if (data.events.length) {
+    appendEvents(data.events);
+    syncTrendLink();
+  }
   renderProgress(data);
-  $("empty").hidden = !live || !!t.childElementCount;
+  $("empty").hidden = !live || !!t.childElementCount || !!pending.length || !!data.activity;
   if (live && !wasLive) {
     resize();
     if (!$("memory").hidden) records(recordPage);
@@ -300,9 +341,22 @@ function render(data) {
 function renderLifecycle(data) {
   const { phase, problem } = data;
   const live = phase === "running";
+  const chat = data.chat;
+  $("chatStatus").hidden = !live || !chat;
+  if (live && chat) {
+    const mode = chat.paused ? " · 멈춤" : chat.limit && chat.used >= chat.limit ? " · 한도 도달" : "";
+    setText("chatIdentity", `${chat.name} · ${chat.room}`);
+    setText("chatUsage", `자동 전송 ${chat.used}/${chat.limit || "무제한"}${mode}`);
+    setText("chatMembers", `${data.lan ? "연결된" : "등록된"} 상대 · ${chat.peers.join(", ") || "없음"}`);
+    setText("chatPauseHelp", data.lan
+      ? "멈추면 초대와 승인 대기가 취소돼요. 기존 연결은 유지하고 앱에 이미 도착한 말은 처리해요."
+      : "멈춰도 이미 받은 말은 처리해요.");
+    setText("pauseChat", chat.paused ? "연결 재개" : "연결 멈추기");
+  }
+  renderLan(live && data.lan, chat?.paused);
   $("remote").hidden = !data.remote;
   if (data.remote)
-    setText("remote", "추론 설정에 따라 대화·기억·화면 요약·대화창 상태가 " + data.remote + " 서버로 전송돼요.");
+    setText("remote", "추론 설정에 따라 대화·기억·관찰 요약·도구 결과·대화창 상태가 " + data.remote + " 서버로 전송돼요.");
   $("setup").hidden = phase !== "ready";
   $("cleanup").hidden = phase !== "ready";
   if (phase !== "ready" && revision) clearPreview();
@@ -329,17 +383,15 @@ function renderLifecycle(data) {
   $("thread").hidden = !$("intro").hidden;
   $("composer").hidden = !live && !(phase === "failed" && $("message").value);
   if (phase === "closed") {
-    $("message").value = "";
+    $("speaker").value = $("message").value = "";
     pendingSend = null;
     error = "";
     saveDraft();
   }
   let note = "";
   if (phase === "failed") {
-    const fix = problem.startsWith("ModuleNotFoundError")
-      ? "baby_agi 환경에 아래 패키지를 설치한 뒤"
-      : "아래 오류를 해결한 뒤";
-    note = "필요한 내용을 복사한 뒤 오른쪽 위에서 ‘종료’를 누르세요. " + fix + " Baby를 다시 실행하세요.";
+    note = problem.startsWith("ModuleNotFoundError") ? updateHelp
+      : "필요한 내용을 복사한 뒤 오른쪽 위에서 ‘종료’를 누르세요. 아래 오류를 해결한 뒤 Baby를 다시 실행하세요.";
   } else if ($("intro").hidden && phase === "closed") {
     note = "종료했어요. 이 탭을 닫아도 돼요.";
   } else if ($("intro").hidden && phase === "closing") {
@@ -356,32 +408,41 @@ function renderProgress(data) {
   const call = active && data.reasoning;
   const running = call ? `추론 ${call.index} 진행 중` : "";
   const progress = data.cancel ? "진행 중인 단계가 끝나면 멈춰요" : running || activities[activity];
-  setText("activity", active ? progress || "" : "");
+  const room = data.state.playroom;
+  const idle = live && !activity && !pending.length;
+  const tab = idle && room?.tab_open;
+  const repeat = idle && room?.repeat_seconds;
+  $("stopPlayroom").hidden = !(tab || repeat);
+  setText("stopPlayroom", [tab && "탭 닫기", repeat && "예약 중단"].filter(Boolean).join("·"));
+  const timing = repeat === "auto" ? "대화·자율 사고 때 관찰" : repeat + "초마다 관찰";
+  const background = [tab && "놀이방 탭 열림", repeat && timing].filter(Boolean).join(" · ");
+  setText("activity", active ? progress || "" : background);
   $("liveTrace").hidden = !active || !(call || trace);
   $("liveStep").hidden = !call;
   $("latestStep").hidden = !call || !trace?.querySelector(".inference");
   setText("stepTime", call ? `작업 ${data.turn} · ${running} · ${call.seconds}초` : "");
   setText("stopStep", data.cancel ? "중단 요청됨" : "작업 중단");
   $("cancel").hidden = !active;
-  $("cancel").title = "지금 단계가 끝나면 이 작업을 멈춰요. 이미 저장한 내용은 그대로 남아요.";
-  const commands = {
-    "/모델 확인": "설치 모델 확인",
-    "/화면 끄기": "화면 관찰 끄기",
-    "/화면 켜기": "화면 관찰 켜기",
-    "/자자": "재우기",
-    "/일어나": "깨우기",
-  };
-  const waiting = pending.map((text) => (Object.hasOwn(commands, text) ? commands[text] : text));
-  setText("queued", waiting.length ? "대기 " + waiting.length + "건 · " + waiting[0].slice(0, 20) : "");
-  $("queued").title = waiting.join("\n");
-  const setting = pending.find((text) => Object.hasOwn(commands, text));
+  $("stopStep").title = $("cancel").title = "지금 단계가 끝나면 작업과 예약 관찰을 멈추고 놀이방 탭을 닫아요. 저장한 내용은 남아요.";
+  const [first = ""] = pending;
+  const preview = Array.from(first).slice(0, 20).join("");
+  setText("queued", pending.length ? `대기 ${pending.length}건 · ${preview}${preview === first ? "" : "…"}` : "");
+  $("queued").title = pending.join("\n");
+  const setting = data.pending_control;
+  // 켜기 요청이 대기하는 동안에는 몸 상태가 그대로여도 취소할 수 있다.
+  const eyesAction = data.state.eyes_enabled ? "끄기" : data.screen_pending === "screen_on" ? "켜기 취소" : "켜기";
+  setText("eyesBtn", eyesAction);
+  $("eyesBtn").setAttribute("aria-label", "화면 관찰 권한 " + eyesAction);
   $("settingsWait").hidden = !live || !pending.length;
-  setText(
-    "settingsWait",
-    setting
-      ? "앞선 작업이 끝나면 ‘" + commands[setting] + "’가 적용돼요. 그때까지는 지금 설정을 사용해요."
-      : "대기 중인 메시지를 처리한 뒤 설정을 바꿀 수 있어요.",
-  );
+  let wait = setting
+    ? "앞선 작업이 끝나면 ‘" + setting + "’가 적용돼요. 그때까지는 지금 설정을 사용해요."
+    : "대기 중인 메시지를 처리한 뒤 나머지 설정을 바꿀 수 있어요.";
+  if (data.screen_pending === "screen_off") {
+    wait = data.state.eyes_enabled
+      ? "진행 중인 단계가 끝나면 화면 관찰부터 끄고 대기 중인 말을 처리해요."
+      : "켜기 요청을 취소했어요. 화면 관찰은 꺼진 채로 유지돼요.";
+  }
+  setText("settingsWait", wait);
 }
 // 비활성 탭은 다른 탭의 신호를 덮지 않는다. 초안이나 키 입력은 상태 조회에 싣지 않는다.
 let typingUntil = 0;
@@ -398,12 +459,15 @@ let polling = false;
 async function poll() {
   if (polling || current?.phase === "closed") return;
   polling = true;
+  const polledInvite = lanCodeId;
   try {
     const data = await api("state", {
       since, version: current?.version ?? -1, request_id: pendingSend?.id, presence: chatPresence(),
     });
     connected = true;
     try {
+      // 초대를 발급하기 전에 시작한 조회가 늦게 돌아와 새 코드를 지우지 않도록 한다.
+      if (polledInvite && polledInvite === lanCodeId && data.lan?.invite !== polledInvite) clearLanCode();
       render(data);
     } catch (e) {
       warn("화면을 갱신하지 못했어요. 탭을 새로고침해 주세요. " + e.message);
@@ -424,6 +488,8 @@ async function poll() {
 // 기다리는 사이 사용자가 새로 쓴 글은 이전 요청의 응답으로 지우지 않는다.
 function acknowledge(id) {
   if (!pendingSend || pendingSend.id !== id) return;
+  // 전송 중 다음 말을 쓰더라도 이전 발화자의 이름이 따라가지 않게 한다.
+  if (!pendingSend.speakerEdited && $("speaker").value === pendingSend.speaker) $("speaker").value = "";
   if (!pendingSend.edited && $("message").value === pendingSend.text) {
     $("message").value = "";
     resize();
@@ -436,12 +502,14 @@ async function act(action, extra = {}) {
   if (busy) return;
   busy = true;
   error = "";
+  const lan = action.startsWith("lan_");
+  if (lan) setText("lanFeedback", "");
   controls();
   let id = crypto.randomUUID();
   if (extra.typed) {
     typingUntil = 0;
-    if (pendingSend?.text === extra.text) id = pendingSend.id;
-    pendingSend = { id, text: extra.text };
+    if (pendingSend?.text === extra.text && pendingSend.speaker === extra.speaker) id = pendingSend.id;
+    pendingSend = { id, text: extra.text, speaker: extra.speaker };
     saveDraft();
     controls();
   }
@@ -449,9 +517,11 @@ async function act(action, extra = {}) {
     await api("action", { action, id, ...extra });
     if (extra.typed) acknowledge(id);
   } catch (e) {
-    if (!extra.typed || pendingSend?.id === id) {
+    if (lan && $("lanDialog").open) setText("lanFeedback", e.message);
+    else if (!extra.typed || pendingSend?.id === id) {
       error = e.message;
       warn(error);
+      if (action === "start" && extra.name && current?.phase === "ready") $("chatSetup").open = true;
     }
   } finally {
     await poll();
@@ -459,13 +529,163 @@ async function act(action, extra = {}) {
     controls();
   }
 }
-$("start").onclick = () => act("start", {
-  version: current.version, observe: $("observe").checked, omit_recent: omittedTurns(),
+$("chatSetup").ontoggle = () => {
+  // 누락된 입력란으로 이동한 직후에는 시작 버튼 쪽으로 다시 스크롤하지 않는다.
+  if ($("chatSetup").open && !$("chatSetup").querySelector("input:focus"))
+    $("start").scrollIntoView({ block: "nearest" });
+};
+$("chatSetup").oninput = () => {
+  const room = $("chatRoom").value.trim(), name = $("chatName").value.trim();
+  const lan = $("lanChat").checked;
+  $("localSetup").hidden = $("localHistory").hidden = $("chatRoom").disabled = lan;
+  $("lanSetup").hidden = !lan;
+  $("chatRoom").required = !lan && !!name;
+  $("chatName").required = lan || !!room;
+  $("chatRoom").setCustomValidity($("chatRoom").required && !room ? "방 이름을 적으세요." : "");
+  $("chatName").setCustomValidity($("chatName").required && !name ? "이 기기의 Baby 이름을 적으세요." : "");
+  const label = lan ? `기기 간 직접 연결 · ${name || "Baby 이름 입력"}`
+    : `대화방 · ${name || "Baby 이름 입력"} · ${room || "방 이름 입력"}`;
+  const limit = $("chatLimit").valueAsNumber;
+  const usage = $("chatLimit").validity.valid && limit !== current?.chat_limit_default
+    ? ` · 자동 전송 ${limit ? limit + "회" : "무제한"}` : "";
+  setText("chatSetupLabel", lan || room || name ? label + usage : "대화방·기기 간 연결 · 선택");
+};
+$("start").onclick = () => {
+  const lan = $("lanChat").checked;
+  const room = lan ? "" : $("chatRoom").value.trim(), name = $("chatName").value.trim();
+  if (lan || room || name) {
+    const invalid = [$("chatRoom"), $("chatName"), $("chatLimit")].find(input => !input.validity.valid);
+    if (invalid) {
+      $("chatSetup").open = true;
+      invalid.scrollIntoView({ block: "center" });
+      invalid.reportValidity();
+      return;
+    }
+  }
+  act("start", {
+    version: current.version, observe: $("observe").checked, public_web: $("publicWeb").checked, omit_recent: omittedTurns(),
+    room, name, lan, send_limit: room || name ? $("chatLimit").valueAsNumber : current.chat_limit_default,
+  });
+};
+$("pauseChat").onclick = () => act("pause_chat", { paused: !current.chat.paused });
+
+// 초대 키는 발급한 탭의 암호 입력란에만 둔다. 상태 조회와 채팅 초안에는 넣지 않는다.
+let lanCodeId = "", lanExpiry;
+function clearLanCode() {
+  clearTimeout(lanExpiry);
+  lanCodeId = $("lanCode").value = "";
+  $("lanSecret").hidden = true;
+  setText("lanFeedback", "");
+}
+function renderLan(lan, paused) {
+  $("manageLan").hidden = !lan;
+  if (!lan) {
+    if (lanCodeId) clearLanCode();
+    if ($("lanDialog").open) $("lanDialog").close();
+    return;
+  }
+  const count = lan.links.filter(link => !link.approved).length;
+  setText("manageLan", count ? `승인 요청 ${count}건` : "연결 관리");
+  $("manageLan").classList.toggle("primary", !!count);
+  setText("lanNotice", paused ? "송수신을 멈췄어요. 대화창에서 연결을 재개하세요."
+    : lan.connecting ? "상대 기기에 연결하고 있어요." : lan.notice);
+  $("lanOffer").hidden = !lan.invite;
+  $("lanIssue").hidden = !!lan.invite;
+  setText("lanAddress", lan.address);
+  $("lanSecret").hidden = !lanCodeId || lanCodeId !== lan.invite;
+  setText("lanCodeHelp", $("lanSecret").hidden
+    ? "코드는 만든 탭에서만 복사할 수 있어요. 잃어버렸다면 초대를 취소하고 다시 만드세요."
+    : "비밀키가 들어 있어요. 신뢰하는 한 사람에게만 전달하세요. 한 번 사용하거나 3분이 지나면 만료돼요.");
+
+  // 같은 상대의 버튼은 그대로 두어 상태 조회 때마다 초점과 스크롤이 움직이지 않게 한다.
+  const list = $("lanLinks");
+  const rows = new Map(Array.from(list.children, row => [row.dataset.link, row]));
+  for (const link of lan.links) {
+    let row = rows.get(link.id);
+    if (!row) {
+      row = node("div", null, "line");
+      row.dataset.link = link.id;
+      const target = node("div"), actions = node("div", null, "actions");
+      target.append(node("strong", link.name), node("small"));
+      const approve = node("button", "승인", "primary"), drop = node("button");
+      approve.dataset.action = "lan_approve";
+      drop.dataset.action = "lan_drop";
+      actions.append(approve, drop);
+      row.append(target, actions);
+      list.append(row);
+    }
+    rows.delete(link.id);
+    const status = link.active ? "연결됨" : link.approved ? "상대 승인 대기" : "승인 필요";
+    const info = row.querySelector("small"), label = `${link.ip} · ${status}`;
+    if (info.textContent !== label) info.textContent = label;
+    row.querySelector("[data-action=lan_approve]").hidden = link.approved;
+    const drop = row.querySelector("[data-action=lan_drop]");
+    const action = link.active ? "연결 끊기" : link.approved ? "요청 취소" : "거절";
+    if (drop.textContent !== action) drop.textContent = action;
+  }
+  for (const row of rows.values()) row.remove();
+}
+$("manageLan").onclick = () => {
+  $("lanDialog").showModal();
+  $("lanBody").scrollTop = 0;
+};
+$("closeLan").onclick = () => $("lanDialog").close();
+$("lanDialog").onclose = () => {
+  $("lanJoin").value = "";
+  setText("lanFeedback", "");
+};
+$("lanInvite").onclick = async () => {
+  if (busy || !$("lanIp").reportValidity()) return;
+  busy = true;
+  controls();
+  setText("lanFeedback", "");
+  try {
+    const { id, code } = await api("invite", { ip: $("lanIp").value.trim() });
+    lanCodeId = id;
+    $("lanCode").value = code;
+    lanExpiry = setTimeout(clearLanCode, 180000);
+  } catch (e) {
+    setText("lanFeedback", e.message);
+  } finally {
+    await poll();
+    busy = false;
+    controls();
+  }
+};
+$("lanCopy").onclick = async () => {
+  const input = $("lanCode");
+  if (!input.value) return;
+  try {
+    await navigator.clipboard.writeText(input.value);
+    setText("lanFeedback", "복사했어요. 전달한 뒤 클립보드에서 지워 주세요.");
+  } catch {
+    setText("lanFeedback", "이 창에서 코드 복사를 다시 눌러 주세요. 계속 실패하면 초대를 취소하고 상대 기기에서 초대해 보세요.");
+  }
+};
+$("lanCancel").onclick = () => act("lan_cancel", { link: current.lan.invite });
+$("lanLinks").onclick = event => {
+  const button = event.target.closest("button[data-action]");
+  if (button) act(button.dataset.action, { link: button.closest("[data-link]").dataset.link });
+};
+$("lanConnect").onclick = () => {
+  if (busy || !$("lanJoin").reportValidity()) return;
+  const code = $("lanJoin").value.trim();
+  $("lanJoin").value = "";
+  act("lan_connect", { code });
+};
+for (const [field, button] of [["lanIp", "lanInvite"], ["lanJoin", "lanConnect"]]) {
+  $(field).onkeydown = event => {
+    if (event.key === "Enter" && !event.repeat && !event.isComposing) $(button).click();
+  };
+}
+window.addEventListener("pagehide", () => {
+  clearLanCode();
+  $("lanJoin").value = "";
 });
 $("quit").onclick = () => {
   let note = "Baby를 계속 실행하려면 이 탭만 닫으세요.";
   if (importingModel) note = "종료하거나 이 탭을 닫으면 모델 등록이 중단될 수 있어요.";
-  else if (current?.installing) note = "종료하면 진행 중인 모델 설치가 중단될 수 있어요.";
+  else if (current?.installing) note = "종료하면 진행 중인 설치가 중단될 수 있어요.";
   else if (current?.phase === "failed") note = "필요한 오류 내용과 대화를 복사했는지 확인해 주세요.";
   dialog(
     "Baby를 종료할까요?",
@@ -483,7 +703,8 @@ $("quit").onclick = () => {
 };
 $("latestStep").onclick = $("liveTrace").onclick = () => jumpToTrace(current.turn, true);
 $("stopStep").onclick = $("cancel").onclick = () => act("cancel", { turn: current.turn });
-$("sleepBtn").onclick = () => act("send", { text: current.state.body_state.asleep ? "/일어나" : "/자자" });
+$("stopPlayroom").onclick = () => act("stop_playroom", { turn: current.turn });
+$("sleepBtn").onclick = () => act(current.state.body_state.asleep ? "wake" : "sleep");
 $("prepareModel").onclick = async () => {
   checkingModels = true;
   controls();
@@ -493,7 +714,7 @@ $("prepareModel").onclick = async () => {
     if (names.length) {
       dialog("추론 모델을 받을까요?", names.join("\n") +
         "\n\n이 컴퓨터의 Ollama에 설치합니다. 모델 크기에 따라 수 GB에서 수십 GB의 디스크 공간이 필요해요.\n설치가 끝나면 다음 작업부터 적용해요.",
-        "다운로드", () => act("prepare_models", { names }));
+        "다운로드", () => prepareAndShow("prepare_models", { names }));
     } else {
       dialog("추론 모델 준비 완료", "이 장비에서 쓸 추론 모델이 모두 설치돼 있어요.", "닫기");
     }
@@ -504,22 +725,32 @@ $("prepareModel").onclick = async () => {
     controls();
   }
 };
-$("refreshModel").onclick = () => act("send", { text: "/모델 확인" });
-$("modelBadge").onclick = () => {
+$("refreshModel").onclick = () => act("refresh_model");
+function showModelSettings() {
   document.querySelector('[data-view="status"]').click();
   if (matchMedia("(max-width: 800px)").matches && !document.body.classList.contains("inspecting"))
     $("inspect").click();
+}
+$("openSetup").onclick = () => {
+  showModelSettings();
+  $("filePanel").open = true;
+  const first = $($("modelPanel").hidden ? "filePanel" : "modelPanel").querySelector("summary");
+  first.focus();
+  first.scrollIntoView({ block: "start" });
+};
+$("modelBadge").onclick = () => {
+  showModelSettings();
   if (!$("modelPanel").hidden) $("modelPanel").open = true;
   $("modelInfo").focus();
 };
 $("eyesBtn").onclick = () => {
-  if (current.state.eyes_enabled) act("send", { text: "/화면 끄기" });
+  if (current.state.eyes_enabled || current.screen_pending === "screen_on") act("screen_off");
   else
     dialog(
-      "화면 관찰을 켤까요?",
-      "깨어 있을 때 마우스가 있는 화면을 캡처해요. 화면 내용이 기억에 남을 수 있어요.",
+      "화면 관찰 권한을 켤까요?",
+      "깨어 있을 때 Baby가 마우스 포인터가 있는 화면을 볼 수 있어요. 화면 내용이 기억에 남을 수 있어요.",
       "켜기",
-      () => act("send", { text: "/화면 켜기" }),
+      () => act("screen_on"),
     );
 };
 function resize() {
@@ -530,6 +761,7 @@ function resize() {
 }
 try {
   const draft = JSON.parse(sessionStorage.getItem(draftKey));
+  $("speaker").value = draft?.speaker || "";
   $("message").value = draft?.text || "";
   pendingSend = draft?.pendingSend || null;
 } catch {
@@ -540,6 +772,10 @@ function noteTyping() {
 }
 $("message").addEventListener("compositionupdate", noteTyping);
 $("message").onblur = () => { typingUntil = 0; };
+$("speaker").oninput = () => {
+  if (pendingSend) pendingSend.speakerEdited = true;
+  saveDraft();
+};
 $("message").oninput = () => {
   noteTyping();
   if (pendingSend) pendingSend.edited = true;
@@ -554,7 +790,7 @@ $("message").onkeydown = (e) => {
 };
 $("chatForm").onsubmit = (e) => {
   e.preventDefault();
-  if (!$("send").disabled) act("send", { text: $("message").value, typed: true });
+  if (!$("send").disabled) act("send", { text: $("message").value, speaker: $("speaker").value, typed: true });
   $("message").focus();
 };
 $("inspect").onclick = () => {

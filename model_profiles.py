@@ -1,4 +1,4 @@
-"""로컬 Ollama의 설치 목록과 화면 관찰 여부로 추론 모델을 고릅니다."""
+"""로컬 Ollama의 설치 목록과 시각 모델 여부로 추론 모델을 고릅니다."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ CHAT_URL = "http://localhost:11434/api/chat"
 SHOW_TIMEOUT = 12  # 등록 직후 확인과 실행 시 모델 확인에 같은 시간을 준다.
 MODELS = {size: f"qwen2.5:{size}b-instruct-q4_K_M" for size in (7, 14, 32)}
 DOWNLOAD_GB = {7: 4.7, 14: 9.0, 32: 19.9}
-SLOTS = ("on", "off")  # 화면 관찰을 켤 때와 끌 때. 직접 고른 모델은 상태별로 따로 둔다.
+SLOTS = ("on", "off")  # 시각 모델을 켤 때와 끌 때. 직접 고른 모델은 상태별로 따로 둔다.
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,7 @@ class Choice:
     gb: float
 
 
-# 자동 선택은 장비별로 보수적으로 유지한다. 직접 비교할 때는 관찰 여부와 상관없이
+# 자동 선택은 장비별로 보수적으로 유지한다. 직접 비교할 때는 시각 모델 사용 여부와 상관없이
 # 같은 모델을 고를 수 있게 한다. 용량은 2026-12-16 Ollama 레지스트리 기준이다.
 CHOICES = (
     *(Choice(tag, f"Qwen2.5 {size}B", DOWNLOAD_GB[size]) for size, tag in MODELS.items()),
@@ -45,12 +45,12 @@ CHOICES = (
 @dataclass(frozen=True)
 class Profile:
     device: str
-    screen_on: int
-    screen_off: int
+    vlm_on: int
+    vlm_off: int
     kind: str = ""  # 장비를 모르면 기본 모델과 설치본만 보여 준다.
 
-    def target(self, eyes: bool) -> int:
-        return self.screen_on if eyes else self.screen_off
+    def target(self, vlm_enabled: bool) -> int:
+        return self.vlm_on if vlm_enabled else self.vlm_off
 
 
 def _read(*args: str) -> str:
@@ -59,7 +59,7 @@ def _read(*args: str) -> str:
     ).strip()
 
 
-# (최소 용량, 화면 켬, 화면 끔). 같은 장비라도 다른 앱·문맥 길이에 따라 여유는 달라진다.
+# (최소 용량, 시각 모델 켬, 시각 모델 끔). 같은 장비라도 다른 앱·문맥 길이에 따라 여유는 달라진다.
 APPLE_GB = ((48, 32, 32), (36, 14, 32), (32, 14, 14), (24, 7, 14))
 # 드라이버 예약분 때문에 12GB 카드도 12288MiB보다 작게 보고된다.
 NVIDIA_GB = ((40, 32, 32), (31, 14, 32), (19, 14, 14), (11, 7, 14))
@@ -225,18 +225,18 @@ def runtime_snapshot(chat_url: str, name: str) -> dict:
 
 
 def select(
-    profile: Profile, eyes: bool, server: str, *, current: str = "", other_choice: str = "",
+    profile: Profile, vlm_enabled: bool, server: str, *, current: str = "", other_choice: str = "",
 ) -> tuple[str, str, str]:
     """요청할 모델명, 대화 화면 표시, 장비와 전환 안내를 반환한다.
 
-    other_choice는 반대쪽 화면 상태에 직접 고른 모델이다. 있으면 그쪽 기본 크기는 설치를 요구하지 않는다.
+    other_choice는 반대쪽 시각 모델 상태에 직접 고른 모델이다. 있으면 그쪽 기본 크기는 설치를 요구하지 않는다.
     """
-    limit = profile.target(eyes)
+    limit = profile.target(vlm_enabled)
     preferred = MODELS[limit]
     try:
         installed = installed_models(server)
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as error:
-        # 설치 직후 목록 조회만 실패해도 쓰던 모델을 내리지 않는다. 화면 관찰 한도는 지킨다.
+        # 설치 직후 목록 조회만 실패해도 쓰던 모델을 내리지 않는다. 시각 모델 한도는 지킨다.
         fallback = current if any(current.lower() == tag.lower() and size <= limit for size, tag in MODELS.items()) else MODELS[7]
         return fallback, short_name(fallback) + " · 설치 확인 실패", f"{profile.device} · Ollama 설치 목록 확인 실패({error})"
 
@@ -244,17 +244,17 @@ def select(
         return max((size for size, tag in MODELS.items() if size <= target and tag.lower() in installed), default=None)
 
     size = available(limit)
-    action = "끄면" if eyes else "켜면"
+    action = "끄면" if vlm_enabled else "켜면"
     note = profile.device
     if other_choice:
-        note += f"\n화면 관찰을 {action} {short_name(other_choice)}"
+        note += f"\n시각 모델을 {action} {short_name(other_choice)}"
         needed = (limit,)
     else:
-        other_limit = profile.target(not eyes)
+        other_limit = profile.target(not vlm_enabled)
         if other_limit != limit:
             other = available(other_limit)
             next_size = f"{other}B" if other else "사용 가능한 모델 없음"
-            note += f"\n화면 관찰을 {action} {next_size}"
+            note += f"\n시각 모델을 {action} {next_size}"
         needed = (limit, other_limit)
     if size is None:
         label = f"{limit}B 설치 필요"
@@ -278,7 +278,7 @@ def release(server: str, name: str) -> None:
 
 
 def preparation_targets(slots: Iterable[str] = SLOTS) -> tuple[str, list[str], str]:
-    """slots는 장비 기준 모델을 쓰는 화면 관찰 상태다."""
+    """slots는 장비 기준 모델을 쓰는 시각 모델 상태다."""
     server = local_server(os.getenv("AGI_OLLAMA_CHAT_URL", CHAT_URL))
     if not server:
         raise ValueError("별도 추론 서버의 모델은 해당 서버에서 준비하세요.")
@@ -287,7 +287,7 @@ def preparation_targets(slots: Iterable[str] = SLOTS) -> tuple[str, list[str], s
         return server, [fixed], f"추론 모델 고정 · {fixed}"
     profile = detect()
     names = [MODELS[size] for size in dict.fromkeys(profile.target(slot == "on") for slot in slots)]
-    return server, names, f"{profile.device} · 화면 켬 {profile.screen_on}B · 끔 {profile.screen_off}B"
+    return server, names, f"{profile.device} · 시각 모델 켬 {profile.vlm_on}B · 끔 {profile.vlm_off}B"
 
 
 def missing_models(slots: Iterable[str] = SLOTS) -> tuple[str, list[str]]:

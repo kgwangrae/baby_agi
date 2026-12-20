@@ -16,14 +16,18 @@ from urllib.parse import urlsplit
 import model_loading
 import model_profiles
 from technical_log import log
-from experiment import checked, saved_conditions, saved_settings
-from interaction import InputQueue, RecentSelection, load_recent_context
+from experiment import DEFAULTS, checked, saved_conditions, saved_settings
+from interaction import Control, DeliveryUnknown, InputQueue, RecentSelection, load_recent_context, speaker_name
+from lan_chat import LanRoom
+from play_browser import BrowserUnavailable, prepare_browser, public_web_enabled
+from peer_chat import ChatRoom
 from tools import parse_emotion_prediction, replace_state_file
 from web import archive, gguf
 from web.records import read_object
 
 
 class Session(InputQueue):
+    CHAT_LIMIT = 24
     # 0.9초마다 화면을 갱신한다. 다른 탭의 빈 요청으로 지우지 않고 갱신이 끊기면 만료한다.
     PRESENCE_TTL = 2.5
 
@@ -47,6 +51,11 @@ class Session(InputQueue):
         host = urlsplit(chat_url).hostname
         self.local_models = bool(model_profiles.local_server(chat_url))
         self.remote = host if host not in ("localhost", "127.0.0.1", "::1") else None
+        self.public_web = public_web_enabled()
+        self.room: ChatRoom | LanRoom | None = None
+        self._lan_routes = {}
+        self.chat = None
+        self._peer_sources: dict[int, str] = {}
         self.events = deque(maxlen=400)
         self.serial = 0
         self.specs = {}
@@ -67,10 +76,15 @@ class Session(InputQueue):
             self.problem = ""
             self.state = {}
             self.recent = []
+            self.recent_limit = DEFAULTS["RECENT_STEP_LIMIT"]
             try:
                 self.state = read_object("runtime_state.json")
                 if "settings" in self.state:
                     self.state["settings"] = saved_settings(self.state["settings"])
+                    limit = self.state["settings"].get("RECENT_STEP_LIMIT", self.recent_limit)
+                    if type(limit) is not int or limit < 0:
+                        raise ValueError("저장된 최근 기록 수를 확인해 주세요.")
+                    self.recent_limit = limit
                 if "previous_expected_emotions" in self.state:
                     self.state["previous_expected_emotions"] = parse_emotion_prediction(self.state["previous_expected_emotions"])
                 self.recent = load_recent_context()
@@ -88,17 +102,17 @@ class Session(InputQueue):
         if version != self.state_version:
             raise ValueError("저장 상태가 달라졌어요. 범위를 다시 확인하세요.")
 
-    def change_storage(self, scope: str, version: int, source=None) -> dict:
+    def change_storage(self, scope: str, version: int, source=None, *, confirmed_empty: str = "") -> dict:
         # 다른 탭에서 시작한 모델 설치가 복원한 선택을 뒤늦게 덮지 않게 한다.
         # 실행 폴더 교체는 서버가 직렬화한다. 압축을 푸는 동안에도 상태 조회는 열어 둔다.
         runtime = "runtime" in archive.groups(scope)
         with self._condition:
             self.verify_storage(version)
             if runtime and self.installing:
-                raise ValueError("모델 준비가 끝나면 몸 상태와 모델 선택을 바꿀 수 있어요.")
+                raise ValueError("브라우저나 모델 준비가 끝나면 몸 상태와 모델 선택을 바꿀 수 있어요.")
             self._changing_runtime = runtime
         try:
-            notice = archive.change(scope, source)
+            notice = archive.change(scope, source, confirmed_empty=confirmed_empty)
             with self._condition:
                 if runtime:
                     self.model_pending = False
@@ -106,6 +120,8 @@ class Session(InputQueue):
                     self.install_note = ""
                 self.reload_saved_state()
                 return dict(self.snapshot(0), storage_notice=notice)
+        except archive.EmptyRestore as warning:
+            return {"confirm_empty": warning.sections}
         finally:
             with self._condition:
                 self._changing_runtime = False
@@ -131,7 +147,7 @@ class Session(InputQueue):
         if self._changing_runtime:
             raise ValueError("복원이나 초기화가 끝나면 모델을 바꿀 수 있어요.")
         if self.installing or self.phase not in ("ready", "running") or (self.phase == "running" and self.model_pending):
-            raise ValueError("모델 준비나 전환이 끝난 뒤 다시 시도하세요.")
+            raise ValueError("설치나 모델 전환이 끝난 뒤 다시 시도하세요.")
 
     def _schedule_model(self, note: str, slot: str = "", name: str = "") -> None:
         # slot이 없으면 선택은 그대로 두고 설치 목록만 다시 읽게 한다.
@@ -233,20 +249,18 @@ class Session(InputQueue):
         script = Path(__file__).resolve().parents[1] / "prepare_models.py"
         note = f"{label} 준비 완료"
         try:
-            with TemporaryFile() as errors, subprocess.Popen(
-                [sys.executable, str(script), kind], stderr=errors, stdout=subprocess.DEVNULL,
-            ) as process:
-                while process.poll() is None:
-                    if self.exit_requested.wait(0.3):
-                        process.terminate()
-                        try:
-                            process.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                        return
-                if process.returncode:
-                    errors.seek(max(0, errors.tell() - 8192))
-                    raise RuntimeError(errors.read().decode(errors="replace"))
+            if kind == "browser":
+                prepare_browser(self._download)
+                note = "브라우저 준비 완료 · 놀이방 기본 페이지를 열어 확인했어요."
+            else:
+                self._download([sys.executable, str(script), kind])
+        except BrowserUnavailable as error:
+            note = error.hint
+        except ModuleNotFoundError:
+            log.exception("%s 준비 실패", label)
+            note = f"{label} 준비에 필요한 패키지가 없어요. 앱을 종료한 뒤 README의 ‘구동 환경 세팅’에서 업데이트 절차를 따르세요."
+        except InterruptedError:
+            note = f"{label} 준비 중단"
         except Exception:
             log.exception("%s 준비 실패", label)
             note = f"{label} 준비 실패 · 연결과 저장 공간을 확인하세요. 자세한 내용은 technical_logs/baby.log에 있어요."
@@ -255,6 +269,27 @@ class Session(InputQueue):
                 self.installing = False
                 self.install_note = note
 
+    def _download(self, command: list[str]) -> None:
+        if self.exit_requested.is_set():
+            raise InterruptedError
+        with TemporaryFile() as errors, subprocess.Popen(
+            command, stderr=errors, stdout=subprocess.DEVNULL,
+        ) as process:
+            while process.poll() is None:
+                if self.exit_requested.wait(0.3):
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    raise InterruptedError
+            if process.returncode:
+                errors.seek(max(0, errors.tell() - 8192))
+                detail = errors.read().decode(errors="replace")
+                if "ModuleNotFoundError:" in detail or "No module named" in detail:
+                    raise ModuleNotFoundError(detail)
+                raise RuntimeError(detail)
+
     def _progress(self, note: str) -> None:
         with self._condition:
             self.install_note = note
@@ -262,10 +297,10 @@ class Session(InputQueue):
     def choose_model(
         self, slot: str | None, name: str = "", *, download: bool = False, stream=None, length: int = 0,
     ) -> None:
-        """화면 관찰을 켤 때(on)나 끌 때(off) 쓸 모델을 정한다. 빈 이름은 장비 기준 선택이다."""
+        """시각 모델을 켤 때(on)나 끌 때(off) 쓸 모델을 정한다. 빈 이름은 장비 기준 선택이다."""
         # 여러 모델을 등록할 때는 적용할 슬롯을 지정하지 않는다.
         if slot not in model_profiles.SLOTS and not (slot is None and stream is not None):
-            raise ValueError("화면 관찰을 켤 때와 끌 때 중 어느 쪽에 쓸지 골라 주세요.")
+            raise ValueError("시각 모델을 켤 때와 끌 때 중 어느 쪽에 쓸지 골라 주세요.")
         # 목록 조회와 파일 전송 동안에도 다른 탭의 대화·상태 확인은 계속된다.
         server = gguf.local_url()
         with self._condition:
@@ -359,12 +394,15 @@ class Session(InputQueue):
                     self.model_choices.pop("vision", None)
                 self.state_version += 1
                 self._schedule_model("")
-            elif action == "prepare_file" and self.phase == "ready":
+            elif action == "prepare_file":
                 self._check_model_change()
                 kind = data.get("kind")
-                if kind not in ("embedding", "vision"):
-                    raise ValueError("준비할 모델을 확인하세요.")
-                label = "임베딩 모델" if kind == "embedding" else "시각 모델"
+                labels = {"embedding": "임베딩 모델", "vision": "시각 모델", "browser": "브라우저"}
+                if not isinstance(kind, str) or kind not in labels:
+                    raise ValueError("준비할 항목을 확인하세요.")
+                if kind != "browser" and self.phase != "ready":
+                    raise ValueError("모델 파일은 앱을 다시 열고 Baby를 시작하기 전에 준비하세요.")
+                label = labels[kind]
                 self.installing = True
                 self.install_note = f"{label} 준비 중"
                 threading.Thread(target=self._prepare_file, args=(kind, label), daemon=True).start()
@@ -378,27 +416,74 @@ class Session(InputQueue):
                 self.model_plan = None
             elif action == "start" and self.phase == "ready" and type(data.get("observe")) is bool:
                 if self.installing:
-                    raise ValueError("모델 준비가 끝난 뒤 시작하세요.")
+                    raise ValueError("설치가 끝난 뒤 시작하세요.")
                 omitted = data.get("omit_recent", [])
+                first = max(1, len(self.recent) - self.recent_limit + 1)
                 if (not isinstance(omitted, list)
-                        or any(type(n) is not int or not 1 <= n <= len(self.recent) for n in omitted)
+                        or any(type(n) is not int or not first <= n <= len(self.recent) for n in omitted)
                         or len(set(omitted)) != len(omitted)):
                     raise ValueError("첫 질문에서 제외할 최근 대화를 다시 선택하세요.")
                 if omitted:
                     if self.recent != load_recent_context():
                         self.reload_saved_state()
                         raise ValueError("최근 대화가 바뀌었어요. 제외할 대화를 다시 선택하세요.")
-                    self.recent_selection = RecentSelection(self.recent, tuple(sorted(omitted)))
+                limit = data.get("send_limit", self.CHAT_LIMIT)
+                if type(limit) is not int or limit < 0:
+                    raise ValueError("자동 전송 한도는 0 이상의 정수로 정해 주세요.")
+                room = data.get("room", "")
+                if data.get("lan") is True:
+                    if room:
+                        raise ValueError("기기 간 연결과 같은 기기 대화방 중 하나만 선택하세요.")
+                    self.room = LanRoom(data.get("name", ""), self._enqueue_peer)
+                    room = "기기 간 직접 연결"
+                else:
+                    self.room = ChatRoom.join(room, data.get("name", ""))
+                if self.room:
+                    try:
+                        peers = self.room.peers()
+                    except OSError:
+                        self.room.close()
+                        raise
+                    self.chat = dict(room=room.strip(), name=self.room.name, peers=peers, paused=False, used=0, limit=limit)
+                self.recent_selection = RecentSelection(self.recent, tuple(sorted(omitted))) if omitted else None
                 self.observe = data["observe"]
+                # 웹 권한은 백업에서 가져오지 않고 이번 실행에만 적용한다.
+                self.public_web = self.public_web and data.get("public_web", True) is True
                 self.phase = "loading"
                 self.start_requested.set()
             elif self.phase != "running" or self._closed:
                 raise ValueError("실행 상태가 바뀌었어요. 화면에서 다시 확인해 주세요.")
+            elif action == "pause_chat" and self.chat and type(data.get("paused")) is bool:
+                if isinstance(self.room, LanRoom):
+                    self.room.pause(data["paused"])
+                self.chat["paused"] = data["paused"]
+                self._condition.notify_all()
+            elif action in ("lan_cancel", "lan_approve", "lan_drop", "lan_connect") and isinstance(self.room, LanRoom):
+                if action == "lan_connect":
+                    self.room.connect(data.get("code"))
+                else:
+                    self.room.decide(action, data.get("link"))
+                self._condition.notify_all()
             elif action == "settings":
                 if self.settings_request is not None or data.get("base") != self.state.get("settings", {}):
                     raise ValueError("다른 변경이 있습니다. 적용된 값을 확인하고 다시 시도해 주세요.")
                 self.settings_request = checked(data.get("values"), self.specs)
                 self.settings_error = ""
+                self._condition.notify_all()
+            elif isinstance(action, str) and action in Control.__members__:
+                if action == "stop_playroom" and (self.activity or self._messages or data.get("turn") != self.turn):
+                    raise ValueError("다음 작업이 시작됐어요. 지금 진행 중인 작업을 확인해 주세요.")
+                if action == "screen_off":
+                    # 권한 회수는 대기 중인 대화보다 앞선다. 앞서 접수한 켜기가 뒤늦게 적용되지 않게 한다.
+                    self._messages = [item for item in self._messages
+                                      if item[0] not in (Control.screen_on, Control.screen_off)]
+                    self._messages.insert(0, (Control.screen_off, "", ""))
+                elif action == "screen_on" and any(m is Control.screen_off for m, _, _ in self._messages):
+                    raise ValueError("화면 관찰 권한을 끄는 중이에요. 꺼진 뒤 다시 켜세요.")
+                elif len(self._messages) >= 32:
+                    raise ValueError("기다리는 작업이 많아요. 잠시 뒤 다시 시도해 주세요.")
+                else:
+                    self._messages.append((Control[action], "", ""))
                 self._condition.notify_all()
             elif action == "send":
                 message = data.get("text")
@@ -406,12 +491,13 @@ class Session(InputQueue):
                     raise ValueError("보낼 내용을 입력해 주세요.")
                 message = message.strip()
                 message.encode("utf-8")
+                speaker = speaker_name(data.get("speaker", ""))
                 if len(self._messages) >= 32:
                     raise ValueError("기다리는 메시지가 많아요. 잠시 뒤 다시 보내 주세요.")
                 if data.get("typed") is True:
                     # 전송을 마친 글을 다음 메시지를 작성 중이라는 단서로 쓰지 않는다.
                     self._presence = ("focused", time.monotonic())
-                self._messages.append((message, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                self._messages.append((message, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), speaker))
                 self._condition.notify_all()
             elif action == "cancel" and self.activity and data.get("turn") == self.turn:
                 self.cancel = True
@@ -419,12 +505,120 @@ class Session(InputQueue):
                 raise ValueError("지금은 이 작업을 할 수 없어요.")
             self.requests.append(request_id)
 
-    def _take_message(self) -> str:
-        # 버튼 명령이 앞뒤 대화에 합쳐지지 않도록 전송 단위로 처리한다.
+    def invite(self, ip: str) -> dict:
+        with self._condition:
+            if self.phase != "running" or self._closed or not isinstance(self.room, LanRoom):
+                raise ValueError("기기 간 직접 연결을 선택하고 Baby를 시작하세요.")
+            return self.room.invite(ip)
+
+    def close(self) -> None:
+        with self._condition:
+            super().close()
+            if isinstance(self.room, LanRoom):
+                self.room.close()
+
+    def _enqueue_peer(self, name: str, text: str, route: str = "") -> bool:
+        with self._condition:
+            if self._closed or self.chat["paused"] or len(self._messages) >= 32:
+                return False
+            if route and self.room.routes().get(name) != route:
+                return False
+            item = (text, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), name)
+            # 같은 이름·시각·본문을 사람이 입력해도 해당 대화방으로 답하지 않는다.
+            self._peer_sources[id(item)] = route
+            self._messages.append(item)
+            self._condition.notify_all()
+            return True
+
+    @staticmethod
+    def _channel(source: str | None) -> str:
+        return "app" if source is None else "direct" if source else "room"
+
+    def _pending_text(self, item: tuple[str | Control, str, str]) -> str:
+        message, _, speaker = item
+        if isinstance(message, Control):
+            return message.value
+        if not speaker:
+            return message
+        # 직접 옮긴 말과 실제 수신한 말이 같아도 대기·실패 화면에서 출처를 구분한다.
+        channel = self._channel(self._peer_sources.get(id(item)))
+        label = {"app": "직접 입력", "room": "같은 기기", "direct": "기기 간 연결"}[channel]
+        return f"{speaker} · {label} · {message}"
+
+    def _take_message(self) -> str | Control:
+        source = self._peer_sources.pop(id(self._messages[0]), None)
+        self.input_channel = self._channel(source)
         message = super()._take_message()
-        self.activity = "user"
+        self._lan_routes = {self.input_speaker: source} if source else {}
+        self.activity = "" if isinstance(message, Control) else "user"
         self.turn += 1
         return message
+
+    def _listen(self) -> None:
+        # 메인 루프는 이미 기다리는 입력을 우선한다. 다음 말은 차례가 올 때까지 수신함에 둔다.
+        with self._condition:
+            while not self._closed:
+                if not self.chat["paused"]:
+                    try:
+                        if not self._messages and (item := self.room.receive()):
+                            self._enqueue_peer(*item)
+                        # 막 가입한 상대가 보낸 첫 말에도 바로 답할 수 있게 수신 뒤에 명단을 읽는다.
+                        self.chat["peers"] = self.room.peers()
+                    except OSError as error:
+                        self.chat["paused"] = True
+                        self.report("error", f"대화방 연결을 멈췄어요. {error}")
+                self._condition.wait(0.5)
+
+    def chat_options(self) -> dict:
+        with self._condition:
+            if not self.chat:
+                return {}
+            # 앱에서 같은 이름을 직접 적은 것만으로는 다른 실행에 답을 보내지 않는다.
+            info = {k: v for k, v in self.chat.items() if k != "room"}
+            if self._closed:
+                info["paused"] = True
+            if isinstance(self.room, LanRoom):
+                # 추론 중 연결이 끊기고 같은 이름이 새로 등록돼도 이전 상대에게 쓴 말을 넘기지 않는다.
+                routes = self.room.routes()
+                if not self.activity:
+                    self._lan_routes.clear()
+                for name, link in routes.items():
+                    self._lan_routes.setdefault(name, link)
+                info["peers"] = sorted(name for name, link in routes.items() if self._lan_routes[name] == link)
+            replying = (self.input_channel != "app" and self.activity == "user"
+                        and self.input_speaker in info["peers"])
+            info["reply_to"] = self.input_speaker if replying else ""
+            return info
+
+    def deliver(self, recipient: str, text: str) -> bool:
+        with self._condition:
+            if not self.chat:
+                return False
+            if self.chat["paused"] or self._closed:
+                raise ValueError("대화방 연결이 멈춰 있어요.")
+            if self.chat["limit"] and self.chat["used"] >= self.chat["limit"]:
+                raise ValueError("이번 실행의 대화방 전송 한도를 다 썼어요.")
+            room = self.room
+            if not isinstance(room, LanRoom):
+                if recipient not in self.chat["peers"]:
+                    return False
+                room.send(recipient, text)
+                self.chat["used"] += 1
+                return True
+            route = self._lan_routes.get(recipient)
+            if not route:
+                return False
+            self.chat["used"] += 1
+        # 상대 수신함의 응답을 기다리는 동안에도 중단과 연결 해제가 가능해야 한다.
+        try:
+            room.send(recipient, text, route)
+        except DeliveryUnknown:
+            raise  # 이미 도착했을 수 있는 말은 한도에 포함한다.
+        except (ValueError, OSError):
+            with self._condition:
+                self.chat["used"] -= 1
+            raise
+        return True
 
     def cancellation_requested(self) -> bool:
         with self._condition:
@@ -438,6 +632,10 @@ class Session(InputQueue):
         with self._condition:
             self.activity = ""
             self.reasoning = None
+            # 마지막 중단 확인과 상태 저장 사이에 받은 요청도 다음 대화 전에 처리한다.
+            room = self.state.get("playroom", {})
+            if self.cancel and (room.get("tab_open") or room.get("repeat_seconds")):
+                self._messages.insert(0, (Control.stop_playroom, "", ""))
             self.cancel = False
             # 설정 변경은 쉬는 중에는 즉시 받고, 진행 중인 추론이나 쓰기는 중단하지 않는다.
             return self._condition.wait_for(
@@ -450,22 +648,27 @@ class Session(InputQueue):
                 if self.phase == "running":
                     old_body = self.state.get("body_state", {})
                     body = value["body_state"]
-                    if (body["asleep"], body["sleep_source"]) != (old_body.get("asleep"), old_body.get("sleep_source")):
+                    if value.get("wake"):
+                        self.report("wake", {**value["wake"], "body": body})
+                    elif (body["asleep"], body["sleep_source"]) != (old_body.get("asleep"), old_body.get("sleep_source")):
                         self.report("notice", "잠들었어요." if body["asleep"] else "깨어났어요.")
                     if self.state.get("eyes_enabled") != value["eyes_enabled"]:
-                        self.report("notice", "화면 관찰을 켰어요." if value["eyes_enabled"] else "화면 관찰을 껐어요.")
+                        self.report("notice", "화면 관찰 권한을 켰어요." if value["eyes_enabled"] else "화면 관찰 권한을 껐어요.")
                 # 다음 추론에서 미독 여부 등을 갱신해도 이미 보낸 시점의 기록은 유지한다.
                 if all(isinstance(value.get(key), (int, float)) for key in ("valence", "mood")):
                     # 쉬는 동안에도 상태는 변한다. 직전 작업이 계속된 것처럼 연결하지 않는다.
                     self.trend_count += 1
-                    turn = self.turn if self.activity else None
+                    turn = self.turn if self.activity and not value.get("wake") else None
                     self.trend.append((datetime.now().isoformat(timespec="seconds"), turn,
-                                       value["valence"], value["mood"]))
+                                       value["valence"], value["mood"], value.get("inference_index") if turn else None,
+                                       value.get("after_inference") if turn else None))
                 self.state = deepcopy(value)
                 self.state_version += 1
                 if self.phase == "loading":
                     self.problem = ""
                     self.phase = "running"
+                    if isinstance(self.room, ChatRoom):
+                        threading.Thread(target=self._listen, daemon=True).start()
             elif kind == "controls":
                 self.specs = value
             elif kind == "model_done":
@@ -479,8 +682,9 @@ class Session(InputQueue):
                 # 진행 중인 호출은 다시 접속해도 보이되, 끝난 호출과 중복해 기록하지 않는다.
                 self.reasoning = (int(value), time.monotonic())
             elif kind == "activity":
-                self.activity = value if value in ("digest", "thought", "cold_review") else ""
+                self.activity = value if value in ("digest", "thought", "cold_review", "observation") else ""
                 if self.activity:
+                    self._lan_routes.clear()
                     self.turn += 1
             elif kind == "history":
                 if value:
@@ -490,16 +694,21 @@ class Session(InputQueue):
                         if turn.get(field):
                             stamp = turn.get("reply_time") if role == "baby" else None
                             end_time = turn.get("reply_end") if role == "baby" else None
-                            self._append(role, turn[field], stamp or turn["time"], end_time)
+                            self._append(role, turn[field], stamp or turn["time"], end_time, turn.get("speaker"))
             else:
                 if kind in ("inference", "finish"):
                     self.reasoning = None
                 stamp = self.input_time if kind == "user" else ""
-                self._append(kind, value, stamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                self._append(kind, value, stamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                             speaker=self.input_speaker, channel=self.input_channel)
 
-    def _append(self, kind, value, stamp, end_time=None):
+    def _append(self, kind, value, stamp, end_time=None, speaker=None, channel=None):
         self.serial += 1
         event = dict(id=self.serial, turn=self.turn, kind=kind, value=deepcopy(value), time=stamp)
+        if kind == "user" and speaker:
+            event["speaker"] = speaker
+            if channel:
+                event["channel"] = channel
         if end_time and end_time != stamp:
             event["end_time"] = end_time
         self.events.append(event)
@@ -534,20 +743,32 @@ class Session(InputQueue):
                 version=self.state_version,
                 accepted=request_id if request_id in self.requests else None,
                 observe=self.observe,
-                remote=self.remote,
-                pending=[message for message, _ in self._messages],
+                remote=self.remote, public_web=self.public_web,
+                chat_limit_default=self.CHAT_LIMIT, chat=deepcopy(self.chat),
+                lan=self.room.snapshot() if isinstance(self.room, LanRoom) else None,
+                pending=[self._pending_text(item) for item in self._messages],
+                pending_control=next((m.value for m, _, _ in self._messages if isinstance(m, Control)), ""),
+                screen_pending=next((m.name for m, _, _ in self._messages
+                                     if m in (Control.screen_on, Control.screen_off)), ""),
                 cancel=self.cancel,
                 events=[e for e in self.events if e["id"] > since],
             )
+            if self.settings_request is not None:
+                snapshot["pending_settings"] = self.settings_request
+            if snapshot["lan"]:
+                snapshot["chat"]["peers"] = sorted(p["name"] for p in snapshot["lan"]["links"] if p["active"])
             if version != self.state_version:
                 snapshot["state"] = self.state
                 snapshot["controls"] = self.specs
                 if self.phase == "ready":
                     snapshot["saved_conditions"] = saved_conditions(self.state.get("settings", {})) + [
-                        f"화면 관찰 {state} {model_profiles.short_name(self.model_choices[slot])}"
+                        f"시각 모델 {state} {model_profiles.short_name(self.model_choices[slot])}"
                         for slot, state in (("on", "켤 때"), ("off", "끌 때")) if self.model_choices[slot]
                     ]
+                    if self.model_choices.get("vision") == "ocr":
+                        snapshot["saved_conditions"].append("글자 인식(OCR)만 사용")
                     snapshot["recent"] = self.recent
+                    snapshot["recent_limit"] = self.recent_limit
             return snapshot
 
     def run(self) -> None:
@@ -568,5 +789,7 @@ class Session(InputQueue):
                     self.close()
                 self.exit_requested.wait()
         with self._condition:
+            if self.room:
+                self.room.close()
             self.phase = "closed"
         self.seen_exit.wait(4)

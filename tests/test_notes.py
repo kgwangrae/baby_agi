@@ -1,7 +1,7 @@
 """메모의 소유 범위, 검색 위치, 중단 뒤 실행 결과의 전달을 확인한다."""
 
 from contextlib import chdir, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import sys
@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from notes import NOTES_PATH, load_notes
+from web import archive
 
 
 class NoteTests(unittest.TestCase):
@@ -106,8 +107,8 @@ class NoteTests(unittest.TestCase):
         memories = Mock()
         memories.retrieve_memory.return_value = main.MemoryRetrieval()
 
-        def action(name, **args):
-            return engine._parse_response(json.dumps(dict(thought="기록을 정리하자", tool=dict(name=name, args=args))))
+        def action(tool, **args):
+            return engine._parse_response(json.dumps(dict(thought="기록을 정리하자", tool=dict(name=tool, args=args))))
 
         def run(*outputs, origin="user"):
             events = []
@@ -122,6 +123,37 @@ class NoteTests(unittest.TestCase):
         cut.status = "truncated"
         done = engine._parse_response('{"thought":"결과를 전하자","response":"확인"}')
         return action, run, cut, done, emotion
+
+    def test_diary_append_retires_the_old_index_only_on_success(self):
+        action, run, _, done, _ = self.record_tasks()
+        self.tool("write_note", text="내일의 준비물")
+        key, = load_notes()
+        statuses, inputs = run(
+            action("read_note", id=key), action("list_diary_files"),
+            action("write_diary_file", title="", content="빈 제목"),
+            action("write_diary_file", title="오늘", content="첫 기록"), done,
+        )
+        self.assertEqual(statuses, ["success", "success", "blocked", "success"])
+        self.assertIn("No diary files found", "".join(inputs[3]))
+        self.assertNotIn("No diary files found", "".join(inputs[4]))
+        self.assertIn("내일의 준비물", "".join(inputs[4]))
+        Path("diary/2025-01-01_daily_diary.md").write_text("이전 기록", encoding="utf-8")
+        _, inputs = run(action("list_diary_files"), action("write_diary_file", title="덧붙임", content="둘째 기록"), done)
+        self.assertIn("2025-01-01", "".join(inputs[-1]))
+        self.assertNotIn("next_before", "".join(inputs[-1]))
+
+    def test_write_again_after_restoring_only_the_playroom(self):
+        action, run, cut, done, _ = self.record_tasks()
+        before = BytesIO()
+        archive.backup(before)
+        letter = Path("playroom/편지.txt")
+        write = action("write_file", name=letter.name, text="안녕")
+        self.assertEqual(run(write, cut)[0], ["success"])
+        archive.change("playroom", before)
+        self.assertFalse(letter.exists())
+        self.assertEqual(run(write, write, done)[0], ["success", "blocked"])
+        self.assertEqual(letter.read_text(encoding="utf-8"), "안녕")
+        self.assertEqual(self.main.RuntimeState.load().playroom.written, 12)
 
     def test_return_to_an_earlier_value_after_an_edit(self):
         action, run, cut, done, emotion = self.record_tasks()

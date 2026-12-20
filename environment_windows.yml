@@ -9,6 +9,8 @@ dependencies:
   - pip:
     - mss
     - pillow
+    - playwright>=1.50
+    - pydantic-monty==1.7.0
     # MLX의 Python 인터페이스와 CUDA 백엔드는 같은 버전을 사용한다.
     - mlx==0.32.5
     - mlx-cuda-13==0.32.5

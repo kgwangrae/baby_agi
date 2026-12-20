@@ -21,7 +21,7 @@ GROUPS = {
     "수면": {
         "SLEEP_SPEED": Field(
             "rest", "수면 배속", 1.0, 1, 20,
-            "잠든 동안 회복과 꿈·기억 정리의 기회가 빨라집니다. 직접 재웠다면 직접 깨워 주세요.",
+            "잠든 동안 실제로 쉴 때만 배속이 적용됩니다. 직접 재웠다면 직접 깨워 주세요.",
         ),
         "SLEEP_RECOVERY_HALF_LIFE": Field(
             "body", "수면 중 피로 반감기(초)", 900.0, 30, 14400,
@@ -29,22 +29,46 @@ GROUPS = {
         ),
         "MIN_SLEEP_FATIGUE": Field(
             "body", "잠들기 시작하는 최소 피로", 0.35, 0.05, 0.9,
-            "각성이 높으면 더 피곤해야 잠듭니다.",
+            "각성이 높으면 더 피곤해야 잠들고, 피로가 남아도 깰 수 있습니다.",
         ),
     },
     "사고와 피로": {
         "THOUGHT_INTERVAL": Field(
-            "rest", "깨어 있을 때 자율 사고 기준 간격(초)", 120.0, 30, 3600,
+            "rest", "깨어 있을 때 자율 사고 기준 간격(초)", 120.0, 10, 3600,
             "기본값에서 생각할 여력이 최대이고 기억 정리가 없으면 15초에 약 12%의 확률로 기회가 생깁니다. "
-            "화면 관찰을 켜면 간격이 짧을수록 화면을 더 자주 읽습니다.",
+            "Baby가 직접 고른 간격이 있으면 그 값을 우선합니다. 실제 기준은 상태 → 도구와 관찰에서 확인하세요.",
         ),
         "DREAM_INTERVAL": Field(
             "rest", "꿈 기준 간격(초)", 240.0, 30, 3600,
-            "잠든 동안 같은 방식으로 꿈을 꿀 기회를 정합니다. 꿈에서 추론하는 동안에는 피로가 쌓여 기상이 늦어질 수 있습니다.",
+            "수면 배속을 높이면 꿈을 꿀 기회도 빨리 옵니다. 꿈속 추론은 피로를 더하고, 각성을 높여 잠을 깨울 수도 있습니다.",
         ),
         "REASONING_FATIGUE_COST": Field(
             "body", "추론 한 번의 피로 비용", 0.005, 0, 0.1,
-            "꿈과 실패한 호출에도 듭니다.",
+            "꿈과 실패한 호출에도 듭니다. 장면 해석은 이 값의 1/5, 글자 인식은 1/50씩 듭니다.",
+        ),
+    },
+    "도구와 관찰": {
+        "DRAWER_GUIDE": Field(
+            "reasoning", "도구 안내 범위", 1, 0, 2,
+            "0은 서랍 사용법만 알려 줍니다. 1은 계산기가 있다는 힌트를 더하고, 2는 내장 도구 설명서를 모두 보여 줍니다.",
+        ),
+        "DRAWER_REVERSED": Field(
+            "reasoning", "서랍 순서 뒤집기", 0, 0, 1,
+            "목록과 전체 설명서의 순서를 뒤집습니다. 검색 결과는 같은 순위 안에서만 뒤집습니다.",
+            toggle=True,
+        ),
+        "BROWSER_SECONDS": Field(
+            "playroom", "브라우저 사용 한도(초)", 0, 0, 86400,
+            "0은 제한 없음. 자작 코드의 웹 읽기도 합산해 몸 상태와 함께 저장합니다. 한도를 바꾸면 열린 페이지가 닫힙니다.",
+        ),
+        "FILE_BYTES": Field(
+            "playroom", "파일·자작 도구 쓰기 한도(바이트)", 0, 0, 100000000,
+            "0은 제한 없음. 작업 파일과 저장·수정한 코드의 UTF-8 크기를 누적합니다. 수첩과 일기는 제외합니다.",
+        ),
+        "AUTO_PACE": Field(
+            "playroom", "관찰·사고 간격을 스스로 선택", 1, 0, 1,
+            "끄면 직접 예약한 관찰을 멈추고 기본 자율 사고 기준 간격을 씁니다. 단발 관찰은 가능합니다.",
+            toggle=True,
         ),
     },
     "교류 선호도": {
@@ -63,24 +87,26 @@ GROUPS = {
             toggle=True,
         ),
     },
-    "최근 생각": {
+    "최근 대화와 활동": {
         "RECENT_STEP_LIMIT": Field(
-            "reasoning", "참고할 판단 수", 8, 0, 24,
-            "이번 작업의 앞선 생각과 이전 활동이 함께 쓰는 자리입니다. 0이면 둘 다 뺍니다. 최근 대화와 현재 입력, 첫 판단의 단서, 이미 한 말과 실행 결과는 남습니다.",
+            "reasoning", "참고할 최근 기록 수", 6, 0, 24,
+            "이번 작업의 앞선 판단, 이전 활동, 최근 문답 순으로 채웁니다. 한 번의 판단에서 본 화면과 한 말, 도구 결과는 합쳐서 1건입니다. "
+            "0건이어도 현재 입력과 방금 한 말, 새로 받은 결과, 따로 찾은 기억은 남을 수 있습니다.",
         ),
         "RECENT_ACTIVITY_SECONDS": Field(
             "reasoning", "이전 활동을 참고할 시간(초)", 300, 0, 3600,
-            "활동을 마친 때부터 잽니다. 0이면 시간이 지나도 새 판단에 밀릴 때까지 남습니다. 수면 배속을 적용합니다.",
+            "활동을 마친 뒤 가상 시간으로 잽니다. 잠든 동안 실제로 쉰 시간에만 배속을 적용합니다. 0이면 건수로만 제한합니다.",
         ),
     },
     "한 작업의 추론 한도": {
         "MAX_REASONING_CALLS": Field(
-            "reasoning", "최대 추론 횟수", 12, 1, 24,
-            "대화 한 차례, 꿈이나 자발적 회상 한 번에 적용합니다. 마지막 추론은 마무리만 하므로 1회로 두면 도구 사용과 추가 회상을 할 수 없습니다.",
+            "reasoning", "최대 추론 횟수", 24, 1, 24,
+            "대화·자율 사고·꿈·회상 한 번에 허용하는 총횟수입니다. "
+            "마지막 1회는 마무리만 하므로 도구를 쓰거나 기억을 더 찾으려면 최소 2회가 필요합니다.",
         ),
         "MAX_TURN_SECONDS": Field(
             "reasoning", "작업 시간(초)", 300.0, 5, 600,
-            "첫 추론을 준비할 때부터 잽니다. 시간이 다 되면 추가 추론과 도구 실행을 멈춥니다.",
+            "첫 추론을 준비할 때부터 실제 시간으로 잽니다. 시간이 다 되면 추가 추론과 도구 실행을 멈춥니다.",
         ),
         "MAX_CALL_TOKENS": Field(
             "reasoning", "추론 한 번의 생성 상한(토큰)", 2_048, 128, 4_096,
@@ -113,6 +139,11 @@ GROUPS = {
         "RETRIEVAL_AROUSAL_WEIGHT": Field(
             "memory", "검색할 때 각성에 주는 가중치", 0.18, 0, 1,
             "높이면 당시 각성이 높았던 기억이 검색에서 유리해집니다.",
+        ),
+        "AWAKE_RECALL_IN_PROMPT": Field(
+            "memory", "자율 사고에 자동 회상 사용", 1, 0, 1,
+            "끄면 혼자 생각을 시작할 때 자동으로 고른 사건을 평가하거나 첫 단서로 쓰지 않습니다. 후보를 읽는 비용과 직접 검색, 꿈은 그대로입니다.",
+            toggle=True,
         ),
         "FLASHBACK_MEMORY_READ_EFFORT": Field(
             "memory", "꿈·자발적 회상의 단서 탐색 비용", 0.15, 0, 2,
@@ -202,8 +233,8 @@ def saved_conditions(values: dict) -> list[str]:
     return conditions
 
 
-def controls(body, emotion, memory, rest, reasoning) -> tuple[dict, dict]:
-    objects = dict(body=body, emotion=emotion, memory=memory, rest=rest, reasoning=reasoning)
+def controls(body, emotion, memory, rest, reasoning, playroom=None) -> tuple[dict, dict]:
+    objects = dict(body=body, emotion=emotion, memory=memory, rest=rest, reasoning=reasoning, playroom=playroom)
     owners, specs = {}, {}
     for group, fields in GROUPS.items():
         for key, field in fields.items():
@@ -241,4 +272,5 @@ def checked(values: Any, specs: dict) -> dict[str, float]:
 def apply(owners: dict, specs: dict, overrides: dict) -> None:
     checked(overrides, specs)
     for key, obj in owners.items():
-        setattr(obj, key, overrides.get(key, specs[key]["default"]))
+        if obj is not None:
+            setattr(obj, key, overrides.get(key, specs[key]["default"]))
