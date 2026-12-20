@@ -197,13 +197,25 @@ def has_forbidden_han(text: str) -> bool:
 
 def repair_forbidden_han_leaks(text: str) -> str:
     """자주 보이는 중국어 모델 누수를 짧은 한국어/영어 표현으로 보존형 치환합니다."""
-    clean_text = normalize_model_punctuation(text)
+    clean_text = unicodedata.normalize("NFC", str(text or ""))
     for source, replacement in HAN_LEAK_REPAIR_TERMS:
         clean_text = clean_text.replace(source, replacement)
     return clean_text
 
+
+def clean_record_text(text: str) -> str:
+    """대화와 관찰 기록에서는 이름의 전각 문자, 인용 부호와 들여쓰기를 보존한다."""
+    clean = repair_forbidden_han_leaks(text).strip()
+    if not FORBIDDEN_HAN_RE.search(clean):
+        return clean
+    # 지원하지 않는 문자만 들어오면 기존처럼 비워 둔다. ‘1億원’을 ‘1원’으로 전달하지 않는다.
+    if not FORBIDDEN_HAN_RE.sub("", clean).strip():
+        return ""
+    return re.sub(FORBIDDEN_HAN_PATTERN + "+", "[한자 생략]", clean)
+
+
 def remove_forbidden_han(text: str) -> str:
-    clean_text = repair_forbidden_han_leaks(text)
+    clean_text = repair_forbidden_han_leaks(text).translate(CJK_PUNCTUATION_TRANSLATION)
     clean_text = FORBIDDEN_HAN_RE.sub("", clean_text)
     clean_text = re.sub(r"[ \t]{2,}", " ", clean_text)
     clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
@@ -291,6 +303,9 @@ def parse_complete_json_object(text: str) -> dict[str, Any] | None:
                 parse_float=finite_float,
                 parse_constant=reject_constant,
             )
+            # JSON은 짝이 끊긴 이모지 이스케이프도 읽는다. 도구를 실행한 뒤 저장이 깨지지 않게 한다.
+            if re.search(r"\\u[dD][89a-fA-F]|[\ud800-\udfff]", candidate):
+                json.dumps(loaded, ensure_ascii=False).encode("utf-8")
         except (ValueError, RecursionError):
             continue
         return loaded if isinstance(loaded, dict) else None
@@ -366,8 +381,8 @@ def _close_json_tail(text: str) -> str:
 def runtime_fields(data: dict, file_path: Path) -> tuple[dict, list, dict]:
     """복원 직전과 다음 실행에서 직전 판단·설정 이력·미완료 쓰기를 같은 기준으로 읽는다."""
     last_experience = data.get("last_experience", {})
-    if not isinstance(last_experience, dict):
-        raise ValueError(f"Expected a last_experience object in {file_path}.")
+    if not isinstance(last_experience, dict) or not isinstance(last_experience.get("origin", ""), str):
+        raise ValueError(f"{file_path}에서 직전 판단과 활동 종류를 읽을 수 없어요.")
     if last_experience.get("model_read") is False:
         # 중단된 도구 결과는 다음 대화에서 이름과 처리 상태를 다시 읽는다.
         result = last_experience.get("tool_result", {})
@@ -381,11 +396,11 @@ def runtime_fields(data: dict, file_path: Path) -> tuple[dict, list, dict]:
         and all(isinstance(pair, list) and len(pair) == 2 for pair in row["changes"].values())
         for row in setting_log
     ):
-        raise ValueError(f"Expected a setting_log list in {file_path}.")
+        raise ValueError(f"{file_path}에서 실험 설정 변경 내역을 읽을 수 없어요.")
 
     pending_writes = data.get("pending_writes", {})
     if not isinstance(pending_writes, dict) or not all(isinstance(v, str) for v in pending_writes.values()):
-        raise ValueError(f"Expected a pending_writes object in {file_path}.")
+        raise ValueError(f"{file_path}에서 완료하지 못한 쓰기 작업 기록을 읽을 수 없어요.")
     return last_experience, setting_log, pending_writes
 
 

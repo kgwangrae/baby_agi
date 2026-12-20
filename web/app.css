@@ -14,7 +14,7 @@ button {border: 0; background: var(--soft); border-radius: 12px; font-size: .92r
 button:hover:enabled {filter: brightness(.95)}
 button:active:enabled {transform: translateY(1px)}
 button:disabled {opacity: .48; cursor: default}
-:focus-visible {outline: 3px solid #276a97; outline-offset: 2px}
+:focus-visible, #events :is(.turn, [data-result-for], [data-result-for] > summary, .inference > summary):focus {outline: 3px solid #276a97; outline-offset: 2px}
 .primary {background: var(--coral); color: #301c16}
 .plain, .link {background: transparent}
 .link {color: var(--muted); padding: 2px 6px; min-height: 32px}
@@ -42,10 +42,11 @@ p {font-size: .94rem; margin: 10px 0 16px; white-space: pre-wrap; overflow-wrap:
 #modelBadge {max-width: 75%; overflow-wrap: anywhere; white-space: normal; text-align: right}
 #modelInfo {white-space: pre-line; font-size: .88rem; overflow-wrap: anywhere; margin-bottom: 0}
 #modelSummary {display: block; margin-top: 3px; font-weight: 400; font-size: .85rem; overflow-wrap: anywhere}
+#filePanel small {display: block; overflow-wrap: anywhere}
 #modelPanel .select {display: grid; grid-template-columns: 4.2rem minmax(0, 1fr); margin: 0 0 10px; font-size: .92rem}
 #modelPanel select {min-width: 0; width: 100%; text-overflow: ellipsis}
 #modelPanel[open] #modelSummary {display: none}
-#modelMeta {display: block; text-align: right; overflow-wrap: anywhere; margin: -5px 0 10px}
+#modelMeta {display: block; text-align: right; word-break: keep-all; overflow-wrap: anywhere; margin: -5px 0 10px}
 #modelMeta:empty {display: none}
 #modelHint {font-size: .87rem; line-height: 1.55; padding: 10px 12px; margin-bottom: 10px; border-radius: 10px;
   white-space: pre-line; overflow-wrap: anywhere; word-break: keep-all; color: #82411d; background: #fff4e5}
@@ -55,10 +56,29 @@ p {font-size: .94rem; margin: 10px 0 16px; white-space: pre-wrap; overflow-wrap:
 #intro img {width: clamp(108px, 21vh, 196px); height: auto}
 #intro h2 {font-size: clamp(1.45rem, 2.4vw, 1.9rem)}
 #setup {margin: 28px auto 0; max-width: 320px}
+#openSetup {display: block; margin: 0 auto 12px; text-decoration: underline; text-underline-offset: 3px}
 #setup label {display: inline-flex; align-items: center; gap: 8px; font-weight: 600; cursor: pointer}
 input[type=checkbox] {width: 21px; height: 21px; accent-color: #b7452a; margin: 0}
 #setup p {font-size: .86rem; margin: 6px 0 22px}
-#recentExperiment {text-align: left; margin-bottom: 14px; font-size: .88rem}
+#chatSetup, #recentExperiment {text-align: left; margin-bottom: 14px; font-size: .88rem}
+#chatSetup summary {overflow-wrap: anywhere}
+#chatSetup label {display: flex; justify-content: space-between; margin-bottom: 8px}
+#chatSetup #lanMode {justify-content: flex-start}
+#chatSetup input:not([type=checkbox]), #lanDialog input {width: 58%; min-width: 0; font: inherit; font-weight: 400; border: 1px solid #adb5bd; border-radius: 8px; padding: 7px}
+#chatHelp {display: block; margin: 4px 0 14px}
+#chatStatus {margin: 0 20px 6px; padding: 6px 10px; border-radius: 12px; background: var(--soft); align-items: flex-start}
+#chatStatus details {flex: 1; min-width: 0; border: 0; overflow: auto; max-height: 24vh}
+#chatStatus summary {font-size: .88rem; padding: 2px 0; overflow-wrap: anywhere}
+#chatSummary>span {min-width: 0}
+#chatIdentity {display: block}
+#chatStatus details:not([open]) #chatIdentity {white-space: nowrap; overflow: hidden; text-overflow: ellipsis}
+#chatUsage {font-size: .82rem; font-weight: 500}
+#chatMembers {margin: 2px 0 6px; font-size: .87rem}
+.chatActions {display: flex; flex-wrap: wrap; gap: 6px}
+.chatActions button, #lanDialog button {flex-shrink: 0; font-size: .86rem; padding-inline: 10px}
+.chatActions button:not(.primary) {background: white}
+#chatStatus:has(#manageLan:not([hidden])) {flex-wrap: wrap}
+#chatStatus:has(#manageLan:not([hidden])) details {flex-basis: 144px}
 #recentTurns {max-height: 31vh; overflow: auto; margin: 6px 0 12px}
 #recentTurns label {display: flex; align-items: flex-start; padding: 10px 6px; font-weight: 400; border-top: 1px solid var(--line); white-space: pre-wrap}
 #recentTurns input {flex-shrink: 0}
@@ -83,7 +103,10 @@ form {display: flex; align-items: flex-end; padding: 9px; gap: 8px; border-radiu
 form:focus-within {border-color: #b94d32; box-shadow: 0 0 0 3px var(--peach)}
 textarea {resize: none; padding: 9px 7px; border: 0; outline: none !important; flex: 1; min-width: 0; max-height: 22vh; line-height: 1.55}
 #send {min-height: 44px; min-width: 78px}
-.foot {margin-top: 5px}
+.foot {margin-top: 5px; flex-wrap: wrap; gap: 4px}
+.foot label {font-size: .82rem; font-weight: 400}
+#speaker {font: inherit; width: 8em; border: 1px solid var(--line); border-radius: 8px; padding: 5px 7px}
+.by span {overflow-wrap: anywhere}
 nav {display: flex; margin: 10px 24px 0; border-bottom: 1px solid var(--line)}
 nav button {flex: 1; padding: 13px 0; border-radius: 0; border-bottom: 3px solid transparent; background: white; color: var(--muted); font-size: 1rem}
 nav [aria-pressed=true] {color: var(--ink); border-color: var(--coral)}
@@ -113,9 +136,26 @@ details[open]>summary::after {transform: rotate(225deg)}
 .record small {display: block; margin-bottom: 6px}
 .select {margin: 18px 0 8px}
 select {padding: 10px; border-radius: 10px; background: white; border: 1px solid #cdd2d8; flex: 1}
-.pages {margin: 15px 0}
+.pages {position: sticky; top: -1px; z-index: 1; background: white; padding: 6px 0; margin-bottom: 8px}
+#pages:not([hidden]) + #rows :is(summary, button) {scroll-margin-top: 60px}
 dialog {width: min(410px, 92vw); border: none; border-radius: 22px; padding: 26px; color: var(--ink)}
 dialog::backdrop {background: #19232866}
+#lanDialog[open] {display: flex; flex-direction: column; padding: 18px 0 0; width: min(460px, 94vw); max-height: 90dvh; word-break: keep-all; overflow-wrap: anywhere}
+#lanDialog > .line {padding: 0 20px 8px}
+#lanDialog p {margin: 0 0 12px; font-size: .91rem}
+#lanDialog > p {padding: 0 20px; margin-bottom: 8px; max-height: 15vh; overflow-y: auto; color: #973f26}
+#lanDialog > p:empty {display: none}
+#lanDialog h3 {margin: 18px 0 8px; font-size: .98rem}
+#lanDialog .line {gap: 6px}
+#lanDialog input {flex: 1; font-size: 1rem}
+#lanDialog small {display: block; margin-top: 6px}
+#lanBody {overflow-y: auto; overscroll-behavior: contain; padding: 10px 20px 22px; border-top: 1px solid var(--line)}
+#lanIssue label {display: block; font-size: .9rem; margin-bottom: 4px}
+#lanSecret {margin-top: 8px}
+#lanLinks > div {padding: 10px; background: var(--soft); border-radius: 10px; margin-top: 6px; flex-wrap: wrap}
+#lanLinks .actions {margin-left: auto; gap: 6px}
+#lanLinks button:not(.primary) {background: white}
+#lanLinks strong {display: block}
 .actions {justify-content: flex-end}
 @media (max-width: 800px) {
   .bar {height: 59px; padding: 0 12px; gap: 4px}
@@ -130,28 +170,34 @@ dialog::backdrop {background: #19232866}
   body.inspecting #side {display: flex}
   #thread, .view {padding: 12px 17px}
   .chatHead {padding: 13px 17px 6px; min-height: 52px}
+  #chatStatus {margin-inline: 10px}
   #composer {padding: 6px 12px 10px}
   .foot small {font-size: .73rem}
   #intro {padding-bottom: 22px}
 }
 
-#empty {margin: auto; text-align: center; color: var(--muted)}
-#empty img {width: 116px}
+/* 작은 창에 긴 초안을 써도 그림부터 줄이고 발화자와 전송 버튼은 남긴다. */
+.chat.panel {overflow-y: auto}
+#empty {margin: auto; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; overflow: hidden}
+#empty img {width: 116px; min-height: 0; object-fit: contain}
 #empty h2 {font-size: 1.07rem; font-weight: 500}
+#empty[hidden] + #thread {min-height: 3rem}
 #empty:not([hidden]) + #thread {flex: 0; padding: 0}
 #unsent {padding: 0 24px; max-height: 20vh; overflow: auto}
 #noState {line-height: 1.75}
-#noState, #intro, #memory p, .notice, .bubble {word-break: keep-all; overflow-wrap: anywhere}
-.turn {margin: 18px 0 6px; font-weight: 650; overflow-wrap: anywhere}
+#noState, #intro, #memory p, .notice, .bubble, #events summary, #events .read, #fields summary {word-break: keep-all; overflow-wrap: anywhere}
+.turn {margin: 18px 0 6px; font-weight: 650; word-break: keep-all; overflow-wrap: anywhere}
 #events .turn {padding: 12px 14px; background: var(--peach); border-radius: 12px}
 .msg .link {font-size: .82rem}
 
 #cleanup[open] {padding-bottom: 10px}
 #confirmation {display: block; width: 100%; margin: 8px 0; padding: 10px; border-radius: 10px; border: 1px solid #adb5bd; font: inherit}
-#remove, .danger {color: white; background: #ac3023; margin-bottom: 12px}
+#remove, .danger {color: white; background: #ac3023}
+#remove {margin-bottom: 12px}
+#activity {word-break: keep-all}
 #queued {display: block; overflow-wrap: anywhere}
 #warning {white-space: pre-line}
-#cancel {flex-shrink: 0}
+#cancel, #stopPlayroom {flex-shrink: 0}
 #composer .progress {min-height: 46px; margin-bottom: 5px}
 #settingsWait {background: #fff6d7; color: #714f14; border-radius: 12px; padding: 12px}
 .notice .link {display: block; padding-left: 0}
@@ -160,12 +206,21 @@ dialog::backdrop {background: #19232866}
 .record summary {padding: 8px 0; color: #525c65; font-size: .86rem}
 #memory > details {margin: 0}
 #memory > details > summary {padding: 11px 0}
-@media (max-height: 680px) {
+/* 낮은 창에서도 권한과 시작 버튼을 함께 읽을 수 있도록 그림부터 줄인다. */
+@media (max-height: 1000px) {
   #intro {padding: 6px 18px 18px}
-  #intro img {width: 84px}
-  #setup {margin-top: 14px}
+  #intro img {width: clamp(56px, 50vh - 300px, 152px)}
+  #setup {margin-top: 14px; max-width: 360px}
   #setup p {margin-bottom: 12px}
+  #setup details {margin-bottom: 8px}
+  #setup summary {padding-block: 9px}
   .chatHead {padding-top: 10px; min-height: 48px}
+}
+@media (max-height: 840px) {
+  #intro:has(#recentExperiment:not([hidden]), #savedConditions:not([hidden])) img {display: none}
+}
+@media (max-height: 600px) {
+  #intro img {display: none}
 }
 
 /* 긴 자료를 읽는 동안에도 대화와 활동 기록의 위치를 유지한다. */
@@ -186,7 +241,7 @@ dialog::backdrop {background: #19232866}
   #stopStep {display: block; padding: 7px 9px}
   #liveStep {font-size: .86rem; gap: 4px}
 }
-.inference > summary, #events > section {scroll-margin-top: 64px}
+#events > section, #events :is(.turn, [data-result-for], [data-result-for] > summary, .inference > summary) {scroll-margin-top: 64px}
 #reader[open] {display: flex; flex-direction: column; width: min(740px, 94vw); max-height: 85vh; max-height: 85dvh; padding: 0}
 #reader .line {padding: 16px 22px; border-bottom: 1px solid var(--line)}
 #readerTitle {overflow-wrap: anywhere; margin: 0; max-height: 4.5em; overflow: auto}
@@ -202,10 +257,15 @@ dialog::backdrop {background: #19232866}
 #fields {padding: 0; border: 0; margin: 0; min-width: 0}
 .setting {display: grid; grid-template-columns: minmax(0, 1fr) 6rem; align-items: center; gap: 5px 10px; margin-bottom: 22px}
 .setting label {font-size: .93rem; font-weight: 600}
-.setting input {width: 100%; min-width: 0; padding: 8px; border: 1px solid #adb5bd; border-radius: 10px; font: inherit}
+.setting input:not([type=checkbox]) {width: 100%; min-width: 0; padding: 8px; border: 1px solid #adb5bd; border-radius: 10px; font: inherit}
+.setting input[type=checkbox] {justify-self: end}
 .setting small, .rates {grid-column: 1 / -1; word-break: keep-all}
 .rates {display: flex; gap: 8px; margin-top: 5px}
 .rates button {flex: 1}
+.preferences {grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px}
+@media (max-width: 420px) {.preferences {grid-template-columns: repeat(2, minmax(0, 1fr))}}
+.preferences button {padding: 6px; font-size: .87rem}
+.preferences button[aria-pressed=true] {background: var(--peach); color: #973f26; box-shadow: inset 0 0 0 2px currentColor}
 #settingsForm .actions {flex-wrap: wrap; justify-content: space-between; margin: 12px 0}
 .applyBar {display: flex; align-items: center; gap: 10px; position: sticky; bottom: -1px; background: white; padding: 10px 0}
 #apply {margin-left: auto; flex-shrink: 0}
@@ -228,24 +288,43 @@ dialog::backdrop {background: #19232866}
 .comparison ol, .comparison ul {padding-left: 1.35em}
 .comparison li {margin-bottom: 9px}
 .comparison .explain { color: #525c65; margin-top: 6px; font-size: .87rem}
-#downloadStatus a {display: inline-block; color: #973f26; font-weight: 600}
+#memory .downloadAction {width: 100%}
+#memory :is(#reviewStatus, #textStatus, #backupResult) a {display: inline-block; color: #973f26; font-weight: 600}
 .comparison details[open] {padding-bottom: 12px}
 
-#storage fieldset {margin: 12px 0; min-width: 0}
-#storage input {max-width: 100%}
+#storage fieldset {margin: 18px 0 12px; min-width: 0; border: 1px solid var(--line); border-radius: 12px}
+#storage legend {font-weight: 650; padding: 0 5px}
+#storage .actions {margin-top: 12px; flex-wrap: wrap; justify-content: flex-start}
+#storage .actions button {padding-inline: 10px}
+#storage input[type=file], #scope {display: block; width: 100%; min-width: 0; margin-top: 5px}
+#storage input[type=file]::file-selector-button {font: inherit; color: inherit; background: var(--soft); border: 0; border-radius: 9px; padding: 8px 12px; cursor: pointer}
+#storage label, #storage small, .download small {display: block}
+#storage small, .download small {margin: 5px 0 10px; color: #525c65; word-break: keep-all; overflow-wrap: anywhere}
+#storage label:has(#includeCookies) {display: flex; gap: 8px; align-items: center}
+#memory :is(#storageResult, #backupResult, #reviewStatus, #textStatus):empty {display: none}
+#scopeHint, #storageNotice {background: var(--soft); padding: 10px 12px; border-radius: 10px; font-size: .88rem}
+#storageNotice {color: #82411d; background: #fff4e5}
+#reset {color: #973f26}
+#dialog {overflow-wrap: anywhere; word-break: keep-all}
+#detail strong, #detail small, #detail span span {display: block; margin-top: 10px}
+#detail strong {color: var(--ink); padding: 10px 12px; border-radius: 10px; background: var(--soft); font-size: .9rem}
+#detail .filename {word-break: break-all}
 #readerBody canvas, #readerBody input[type=range] {display: block; width: 100%}
 
 #modelDialog {width: min(460px, 94vw); max-height: 90dvh; word-break: keep-all; overflow-wrap: anywhere}
 #modelForm {display: block; padding: 0; border: none; box-shadow: none}
-#modelForm label {display: block; font-weight: 650; margin: 16px 0 6px}
-#modelForm select, #modelFiles {width: 100%; min-width: 0}
-#modelFiles {font: inherit; font-size: .88rem}
-#modelFiles::file-selector-button {padding: 9px 12px; border: 0; border-radius: 10px; margin-right: 10px; cursor: pointer; background: var(--soft); color: var(--ink); font: inherit; font-weight: 650}
+#modelForm label {display: block; font-weight: 650; font-size: .9rem; margin-bottom: 6px}
+#modelForm .modelActions button {white-space: normal; font-size: .86rem}
+#modelForm .importFooter {position: sticky; bottom: -26px; background: white; border-top: 1px solid var(--line); padding: 10px 0 16px; margin-bottom: -16px}
+#modelForm .importFooter p {margin: 0 0 8px}
+#importList > div {padding-block: 8px; border-top: 1px solid var(--line)}
+#importList label span {white-space: nowrap}
+#importList .problem {color: #923b22}
 #modelForm small, #modelForm p {display: block; margin-top: 7px; font-size: .9rem}
 .alias {display: flex; align-items: center; gap: 6px; color: var(--muted)}
 .alias input {min-width: 0; flex: 1; padding: 8px; border-radius: 10px; border: 1px solid #adb5bd; font: inherit}
 #modelForm p:empty {display: none}
-#modelForm #modelPolicy {margin: 16px 0; padding: 12px; border-radius: 12px; background: var(--soft)}
+#modelForm #modelPolicy {margin: 8px 0; padding: 10px; border-radius: 12px; background: var(--soft)}
 #modelProgress, #fileSize {color: #116b75}
 #modelError:not(:empty) {color: #923b22; margin-bottom: 14px}
 #modelInstallNote {white-space: pre-line; overflow-wrap: anywhere}
@@ -266,7 +345,7 @@ dialog::backdrop {background: #19232866}
 .legend strong + strong::before {border-top-style: dashed}
 .trend canvas {height: 240px; cursor: crosshair}
 .trend input {margin: 8px 0; accent-color: #1e6571}
-.trendSelection {display: flex; align-items: center; justify-content: space-between; gap: 8px}
+.trendSelection {display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 8px}
 .trendSelection button {flex-shrink: 0; color: #116b75; padding-inline: 0}
 .trend p {font-size: .94rem; color: var(--ink); margin: 8px 0}
 .setting .example {grid-column: 1 / -1; font-size: .88rem; padding: 10px 12px; border-radius: 10px; background: var(--soft); word-break: keep-all}

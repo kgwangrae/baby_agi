@@ -9,10 +9,10 @@ import shutil
 import stat
 from pathlib import Path
 
-from embedding_input import embedding_mode, encode_search_inputs, search_input
+from embedding_input import embedding_mode, encode_search_inputs, search_input, token_count
 from interaction import single_runtime
 from model_loading import load_embedding_model
-from web.archive import EXPERIMENT, FILES, check_local, copy_directory, inspect_databases, recover
+from web.archive import EXPERIMENT, FILES, check_component, copy_directory, inspect_databases, recover
 
 
 STATE_PATHS = tuple(FILES[key] for key in EXPERIMENT if key in FILES)
@@ -32,11 +32,16 @@ def copy_state(source: Path, target: Path) -> None:
     if target == source or target.is_relative_to(source):
         raise ValueError("원본과 다른 새 폴더를 지정하세요. 예: ../baby-memory-test")
     episode_folder(source)
-    target.mkdir(parents=True, exist_ok=False, mode=0o700)
+    try:
+        target.mkdir(parents=True, exist_ok=False, mode=0o700)
+    except FileExistsError as error:
+        raise ValueError(f"이미 있는 경로입니다. --copy-to에 새 폴더 이름을 지정하세요. {target}") from error
+    except NotADirectoryError as error:
+        raise ValueError(f"사본을 만들 위치가 폴더인지 확인하세요. {target.parent}") from error
     try:
         for name in STATE_PATHS:
             origin = source / name
-            check_local(origin)
+            check_component(origin)
             try:
                 mode = origin.stat().st_mode
             except FileNotFoundError:
@@ -79,7 +84,7 @@ def reindex(encoder, *, apply: bool = False) -> None:
             documents = rows["documents"]
             ids = rows["ids"]
             prepared = [search_input(encoder, doc) for doc in documents]
-            overflow += sum(len(tokenizer.encode(doc, add_special_tokens=True)) > limit for doc in documents)
+            overflow += sum(token_count(tokenizer, doc) > limit for doc in documents)
             changed += sum(doc != item.view for doc, item in zip(documents, prepared, strict=True))
             split += sum(len(item.parts) > 1 for item in prepared)
             chunks += sum(len(item.parts) for item in prepared)
@@ -128,7 +133,7 @@ def consolidate(encoder, ids: list[str]) -> None:
             raise ValueError("같은 근거에서 파생된 기억이 겹칩니다. 중복되지 않는 기록을 선택하세요.")
         seen.update(roots)
     engine = ReasoningEngine()
-    print(f"추론 모델 · {engine.select_model(eyes=False)}")
+    print(f"추론 모델 · {engine.select_model(vlm_enabled=False)}")
     try:
         summary, meta, new_id = manager._consolidate_memories(
             documents, metadata, engine, source_ids=ids,
@@ -177,16 +182,16 @@ def main() -> None:
 
     source = Path.cwd()
     app_path = Path(__file__).resolve().with_name("app.py")
-    with single_runtime():
-        recover()
-        try:
+    try:
+        with single_runtime():
+            recover()
             if args.command == "audit":
                 inspect_databases([episode_folder(source)], audit)
                 return
             target = args.copy_to.resolve()
             copy_state(source, target)
-        except ValueError as error:
-            parser.error(str(error))
+    except (ValueError, OSError, RuntimeError) as error:
+        parser.error(str(error))
     if args.command != "copy":
         os.chdir(target)
         with single_runtime():
@@ -195,8 +200,9 @@ def main() -> None:
                 reindex(encoder, apply=True)
             else:
                 consolidate(encoder, args.ids)
-    print(f"실험용 상태: {target}")
-    print(f'이 폴더에서 python "{app_path}"로 실행하세요.')
+    print(f"실험용 사본을 만들었습니다. {target}")
+    print("사본 폴더로 이동한 뒤 baby_agi 환경에서 아래 명령을 실행하세요.")
+    print(f'python "{app_path}"')
 
 
 if __name__ == "__main__":

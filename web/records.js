@@ -5,6 +5,7 @@ let recordPage = 0,
   shownCategory = "",
   pages = 0;
 let reading = false,
+  drawerReversed = false,
   exporting = false,
   reviewing = false,
   revision = "";
@@ -14,9 +15,11 @@ function recordControls() {
   $("refresh").disabled = !available || reading;
   $("prev").disabled = !available || reading || !recordPage;
   $("next").disabled = !available || reading || recordPage + 1 >= pages;
-  $("export").disabled = !available || exporting;
+  $("export").disabled = $("reviewZip").disabled = !available || exporting;
   $("preview").disabled = !available || reviewing;
   $("remove").disabled = !available || reviewing || !revision;
+  if (available && !reading && shownCategory === "custom" &&
+      drawerReversed !== Boolean(current?.state?.settings?.DRAWER_REVERSED)) records(recordPage);
 }
 function invalidateRecords() {
   ++recordRequest;
@@ -28,29 +31,48 @@ function invalidateRecords() {
 }
 function recordCard(row) {
   const card = node("article", null, "record");
+  if (shownCategory === "custom") {
+    card.append(
+      node("small", "서랍 " + row.position + "번 · 버전 " + row.version),
+      node("strong", row.id),
+      readButton(row.id + " · " + row.version, row.text, "코드 보기"),
+    );
+    return card;
+  }
+  const stamp = recordTime(row.meta?.time);
   if (row.meta) {
-    const score = Number.isFinite(row.meta.valence) ? "유쾌도 " + row.meta.valence.toFixed(2) : "";
-    card.append(node("small", [row.meta.time, score].filter(Boolean).join(" · ") || "기억"));
+    const origin = shownCategory === "emotion" ? emotionMemoryLabel(row.id) : "";
+    const valence = Number.isFinite(row.meta.valence) ? "유쾌도 " + score(row.meta.valence) : "";
+    card.append(node("small", [origin, stamp, valence].filter(Boolean).join(" · ") || "기억"));
   } else card.append(node("strong", row.id));
   if (row.text.length > 180 || row.text.split("\n").length > 5) {
     card.append(
       node("div", row.text, "excerpt"),
-      readButton(row.meta?.time || row.id, row.text, "전체 내용 보기"),
+      readButton(stamp || row.id, row.text, "전체 내용 보기"),
     );
-  } else card.append(node("div", row.text));
+  } else card.append(row.text ? node("div", row.text) : node("small", "내용이 비어 있어요."));
   if (row.meta) {
-    const { review_text, review_evidence_excerpt, ...meta } = row.meta;
-    if (review_text) {
-      card.append(details("현재의 회상 표현", {
-        "회상": review_text, "마지막 검토": meta.reviewed_at, "관련 경험 ID": meta.review_evidence_id,
-        ...(review_evidence_excerpt ? { "재정리에 사용한 경험 발췌": review_evidence_excerpt } : {}),
-      }));
+    const {review_text, review_evidence_excerpt, review_evidence_id, reviewed_at, embedding_view, ...meta} = row.meta;
+    if (review_text || review_evidence_excerpt || reviewed_at) {
+      const review = node("details");
+      review.append(node("summary", review_text ? "현재 해석과 근거" : "현재 해석 · 보관 원문 사용"));
+      if (reviewed_at) review.append(node("small", "마지막 검토 · " + recordTime(reviewed_at)));
+      if (review_text) review.append(value(review_text));
+      if (review_evidence_excerpt) review.append(node("b", "해석에 참고한 경험"), compact("경험 발췌", review_evidence_excerpt));
+      card.append(review);
     }
-    card.append(details("상세 정보", { ID: row.id, ...meta }));
+    const info = node("details");
+    info.append(node("summary", "상세 정보"), value({
+      ID: row.id, ...meta, ...(review_evidence_id ? {"해석에 참고한 경험 ID": review_evidence_id} : {}),
+    }));
+    if (embedding_view) info.append(embedding_view === row.text
+      ? node("small", "검색에 쓴 내용은 원문과 같아요.")
+      : readButton("검색에 쓴 내용", embedding_view, "검색에 쓴 내용 보기"));
+    card.append(info);
   }
   return card;
 }
-async function records(page, resetScroll = true) {
+async function records(page, reveal = false) {
   const id = ++recordRequest,
     key = $("category").value;
   if (shownCategory !== key) {
@@ -59,66 +81,99 @@ async function records(page, resetScroll = true) {
     shownCategory = key;
     recordPage = pages = 0;
   }
+  if (key === "custom") drawerReversed = Boolean(current?.state?.settings?.DRAWER_REVERSED);
   reading = true;
   recordControls();
   $("count").textContent = "기록을 읽고 있어요";
+  const stillHere = watchMemoryResult($("count"));
   try {
     const data = await api("records", { key, page });
     if (id !== recordRequest) return;
-    if (!data.rows.length && page) return records(0);
+    if (!data.rows.length && page) return records(0, reveal && stillHere());
+    reveal = reveal && stillHere();
     recordPage = page;
     pages = Math.ceil(data.total / data.size);
     const stamp = new Date().toLocaleTimeString("ko-KR");
-    $("count").textContent =
-      (data.total ? "전체 " + data.total.toLocaleString() + "건" : "저장된 기록이 없어요.") +
-      " · " +
-      stamp +
-      " 조회";
+    const count = key === "playroom" ? "조회 가능한 파일 " + data.total.toLocaleString() + "개"
+      : data.drawer ? "자작 도구 " + data.total.toLocaleString() + "개"
+      : data.total ? "전체 " + data.total.toLocaleString() + "건" : "저장된 기록이 없어요.";
+    $("count").textContent = count + " · " + stamp + " 조회";
     $("rows").replaceChildren(...data.rows.map(recordCard));
+    if (data.hint) $("rows").append(node("small", data.hint, "value"));
+    if (data.drawer) {
+      $("rows").prepend(readButton(
+        "조회 당시 서랍 순서 · 도구 " + data.drawer.length + "개",
+        () => data.drawer.map((title, i) => (i + 1) + ". " + title).join("\n"),
+        data.reversed ? "서랍 순서 보기 · 뒤집기 적용" : "서랍 순서 보기",
+      ));
+    }
     $("pages").hidden = pages < 2;
-    $("page").textContent = page + 1 + " / " + pages;
-    if (resetScroll) $("memory").scrollTop = 0;
+    $("page").textContent = page + 1 + " / " + pages + "쪽";
   } catch (e) {
     if (id !== recordRequest) return;
-    const previous = $("rows").childElementCount ? "이전에 읽은 목록을 표시하고 있어요. " : "";
-    $("count").textContent = previous + "기록을 읽지 못했어요. 새로고침해 주세요. " + e.message;
+    reveal = reveal && stillHere();
+    const previous = $("rows").querySelector(".record, button") ? "이전에 읽은 목록을 표시하고 있어요. " : "";
+    if (!previous) $("rows").replaceChildren();
+    $("count").textContent = previous + "조회 실패 · " + e.message;
   } finally {
     if (id === recordRequest) {
       reading = false;
       recordControls();
+      if (reveal) {
+        if (document.activeElement === document.body) $("category").focus({preventScroll: true});
+        const view = $("memory").getBoundingClientRect();
+        const first = $("rows").firstElementChild || $("count");
+        if ($("category").getBoundingClientRect().top < view.top ||
+            first.getBoundingClientRect().bottom > view.bottom)
+          $("category").scrollIntoView({block: "start"});
+      }
     }
   }
 }
-$("category").onchange = () => records(0);
-$("refresh").onclick = () => records(recordPage);
-$("prev").onclick = () => records(recordPage - 1);
-$("next").onclick = () => records(recordPage + 1);
-$("export").onclick = async () => {
+$("category").onchange = () => records(0, true);
+$("refresh").onclick = () => records(recordPage, true);
+$("prev").onclick = () => records(recordPage - 1, true);
+$("next").onclick = () => records(recordPage + 1, true);
+$("export").onclick = () => downloadRecords(false);
+$("reviewZip").onclick = () => downloadRecords(true);
+// 응답을 기다리는 사이 다른 곳을 읽기 시작했다면 그 자리를 지킨다.
+function watchMemoryResult(status) {
+  const top = $("memory").scrollTop;
+  return () => $("memory").scrollTop === top && status.getClientRects().length > 0 &&
+    !status.closest("details:not([open])") &&
+    !document.querySelector("dialog[open]");
+}
+async function downloadRecords(review) {
   exporting = true;
   recordControls();
-  const status = $("downloadStatus");
-  status.textContent = "기억을 한 파일로 모으고 있어요.";
+  const status = $(review ? "reviewStatus" : "textStatus");
+  status.textContent = review ? "최근 작업과 기억을 나눠 담고 있어요." : "기억을 한 파일로 모으고 있어요.";
+  const stillHere = watchMemoryResult(status);
   try {
-    const response = await api("export", {});
-    const filename = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1];
-    if (!filename) throw Error("화면을 새로 열고 다시 받아 주세요.");
-    const link = node("a", "다시 다운로드");
-    link.download = filename;
-    link.href = URL.createObjectURL(await response.blob());
-    status.replaceChildren("브라우저의 다운로드 목록을 확인해 주세요. ", link);
-    link.click();
-    // 자동 다운로드가 차단돼도 같은 파일을 다시 받을 수 있게 한다.
-    setTimeout(() => {
-      URL.revokeObjectURL(link.href);
-      link.remove();
-    }, 60000);
+    const response = await api("export", { review });
+    await offerDownload(response, status, review ? "검토용 ZIP" : "텍스트 파일");
   } catch (e) {
     status.textContent = "파일을 받지 못했어요. " + e.message;
   } finally {
     exporting = false;
     recordControls();
+    if (stillHere()) status.scrollIntoView({block: "nearest"});
   }
-};
+}
+// 자동 다운로드가 차단돼도 같은 파일을 다시 받을 수 있게 한다.
+async function offerDownload(response, status, kind) {
+  const filename = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1];
+  if (!filename) throw Error("화면을 새로 열고 다시 받아 주세요.");
+  const link = node("a", "다시 다운로드");
+  link.download = filename;
+  link.href = URL.createObjectURL(await response.blob());
+  status.replaceChildren(node("strong", kind), node("small", filename), "브라우저 다운로드 목록을 확인하세요. ", link);
+  link.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(link.href);
+    link.remove();
+  }, 60000);
+}
 function clearPreview() {
   revision = "";
   $("targets").replaceChildren();
@@ -179,6 +234,6 @@ $("remove").onclick = () => {
         recordControls();
       }
     },
-    true,
+    { deleting: true },
   );
 };

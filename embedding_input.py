@@ -8,7 +8,7 @@ import os
 import re
 from typing import Any, NamedTuple
 
-from tools import parse_emotion_prediction, remove_forbidden_han
+from tools import clean_record_text, parse_emotion_prediction
 
 
 def embedding_mode(*, emotion: bool = False) -> str:
@@ -20,12 +20,17 @@ def embedding_mode(*, emotion: bool = False) -> str:
     return mode if mode in {"raw", "compact"} else "split"
 
 
+def token_count(tokenizer: Any, text: str, *, special: bool = True) -> int:
+    # 분할 전 원문도 끝까지 세야 합니다. 길이·위치 측정에서만 경고를 끄고 모델 호출은 그대로 둡니다.
+    return len(tokenizer.encode(text, add_special_tokens=special, verbose=False))
+
+
 def _fits(encoder: Any, text: str) -> bool:
     tokenizer = getattr(encoder, "tokenizer", None)
     limit = getattr(encoder, "max_seq_length", None)
     return (
         tokenizer is not None and type(limit) is int
-        and len(tokenizer.encode(text, add_special_tokens=True)) <= limit
+        and token_count(tokenizer, text) <= limit
     )
 
 
@@ -40,7 +45,7 @@ def _edge(text: str, count: int, tokenizer: Any, offsets: list | None, *, tail: 
     while lo < hi:
         mid = (lo + hi + 1) // 2
         part = text[-mid:] if tail else text[:mid]
-        if len(tokenizer.encode(part, add_special_tokens=False)) <= count:
+        if token_count(tokenizer, part, special=False) <= count:
             lo = mid
         else:
             hi = mid - 1
@@ -55,22 +60,22 @@ def compact_parts(encoder: Any, parts: list[tuple[str, int]]) -> str:
     limit = getattr(encoder, "max_seq_length", None)
     if tokenizer is None or type(limit) is not int or limit < 8:
         return joined
-    if len(tokenizer.encode(joined, add_special_tokens=True)) <= limit:
+    if token_count(tokenizer, joined) <= limit:
         return joined
 
-    token_lists = [tokenizer.encode(text, add_special_tokens=False) for text, _ in fields]
+    lengths = [token_count(tokenizer, text, special=False) for text, _ in fields]
     offsets = [None] * len(fields)
     if getattr(tokenizer, "is_fast", False):
         for i, (text, _) in enumerate(fields):
-            spans = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
-            if len(spans) == len(token_lists[i]) and all(start < end for start, end in spans):
+            spans = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True, verbose=False)["offset_mapping"]
+            if len(spans) == lengths[i] and all(start < end for start, end in spans):
                 offsets[i] = spans
     special = tokenizer.num_special_tokens_to_add(pair=False)
     budget = max(0, limit - special)
     amounts = [0] * len(fields)
     # 짧은 단서를 먼저 온전히 보존할 여지를 주고, 남은 자리는 가중치에 따라 배분합니다.
     while budget:
-        options = [i for i, tokens in enumerate(token_lists) if amounts[i] < len(tokens)]
+        options = [i for i, length in enumerate(lengths) if amounts[i] < length]
         if not options:
             break
         index = min(options, key=lambda i: (amounts[i] / fields[i][1], i))
@@ -79,8 +84,8 @@ def compact_parts(encoder: Any, parts: list[tuple[str, int]]) -> str:
 
     def render() -> str:
         excerpts = []
-        for i, ((text, _), tokens, count) in enumerate(zip(fields, token_lists, amounts, strict=True)):
-            if count >= len(tokens):
+        for i, ((text, _), length, count) in enumerate(zip(fields, lengths, amounts, strict=True)):
+            if count >= length:
                 excerpts.append(text)
             elif count >= 6:
                 # 생략 위치를 표시해 서로 떨어진 문구를 하나의 사실처럼 연결하지 않습니다.
@@ -96,7 +101,7 @@ def compact_parts(encoder: Any, parts: list[tuple[str, int]]) -> str:
 
     result = render()
     # 원문 일부를 떼면 경계의 토큰화가 달라질 수 있으므로 최종 길이를 다시 확인합니다.
-    while any(amounts) and len(tokenizer.encode(result, add_special_tokens=True)) > limit:
+    while any(amounts) and token_count(tokenizer, result) > limit:
         index = max(range(len(amounts)), key=lambda i: amounts[i] / fields[i][1])
         amounts[index] -= 1
         result = render()
@@ -237,7 +242,7 @@ def search_input(encoder: Any, text: str, *, query: bool = False) -> SearchInput
         raise ValueError("임베딩 입력에 본문을 담을 공간이 없습니다.")
     ends = []
     if getattr(tokenizer, "is_fast", False) is True:
-        spans = tokenizer(view, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+        spans = tokenizer(view, add_special_tokens=False, return_offsets_mapping=True, verbose=False)["offset_mapping"]
         ends = [end for _, end in spans]
 
     parts = []
@@ -246,11 +251,11 @@ def search_input(encoder: Any, text: str, *, query: bool = False) -> SearchInput
         # 한도에 가까운 문장·항목 경계를 우선합니다. 구간마다 시작 토큰이 달라질 수 있습니다.
         stop = bisect_right(ends, start) + budget
         end = ends[stop - 1] if stop < len(ends) else len(view)
-        if not ends or len(tokenizer.encode(view[start:end], add_special_tokens=True)) > limit:
+        if not ends or token_count(tokenizer, view[start:end]) > limit:
             lo = start
             while lo < end:
                 mid = (lo + end + 1) // 2
-                if len(tokenizer.encode(view[start:mid], add_special_tokens=True)) <= limit:
+                if token_count(tokenizer, view[start:mid]) <= limit:
                     lo = mid
                 else:
                     end = mid - 1
@@ -258,7 +263,7 @@ def search_input(encoder: Any, text: str, *, query: bool = False) -> SearchInput
             boundaries = _BOUNDARY.finditer(view, (start + end) // 2, end)
             end = max((boundary.end() for boundary in boundaries), default=end)
         piece = view[start:end]
-        count = len(tokenizer.encode(piece, add_special_tokens=True)) - special
+        count = token_count(tokenizer, piece) - special
         if end <= start or not 0 <= count <= budget:
             raise ValueError("기억을 임베딩 입력 한도 안에서 나눌 수 없습니다.")
         if count:
@@ -318,4 +323,4 @@ def emotion_view(
             evidence = " ".join(text for text, _ in episode_parts(excerpt)[:3] if text.strip())
             if evidence:
                 parts.append((_field("Past memory", evidence), 1))
-    return compact_parts(encoder, [(remove_forbidden_han(text), weight) for text, weight in parts])
+    return compact_parts(encoder, [(clean_record_text(text), weight) for text, weight in parts])

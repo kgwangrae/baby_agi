@@ -25,10 +25,10 @@
 👶: 안녕하세요, Papa!
 ```
 
-* Future design ideas and the architecture roadmap are documented in [TODO.md](TODO.md).
+* [Open questions](TODO.md) range from how one Baby grows to how Babies with different histories might form a society.
 * This project implements a tiny digital lifeform inside a MacBook that interacts with its user, mirroring the curiosity, emotional volatility, and learning patterns of a toddler.
 * `Baby` spoke its very first words to Dad on May 19, 2026.
-* **Tip:** Use the [local app](#run) to follow Baby’s thoughts, emotions, and sleep while you chat.
+* [Install or update](#environment-setup) · [Run the app and read activity logs](#run) · [Back up and restore](#creating-restoring-and-sharing-state-snapshots)
 
 *AI-translated from the [Korean original](README_ko.md).*
 
@@ -38,7 +38,7 @@
 The explosive evolution of AI is an inevitable reality already unfolding in front of us. In the midst of this massive shift, the value we must protect most is that the benefits of this technology should never be monopolized by a small privileged class. Rich or not, everyone should be able to reliably and equally enjoy the abundance and convenience created by AI progress. This project is built to run on a normal consumer MacBook (MBP M4 Pro with 24GB RAM), as a practical demonstration that this kind of universal intelligence can be made feasible.
 
 * **Free Thought, Safe Action**: `The Playpen Architecture`
-Legacy approaches that force intelligent agents into rigid predefined constraints choke off the agent's real potential. More importantly, static boundaries can never structurally keep up with social norms that change across time and culture. Just as we do not police a teenager's thoughts but temporarily withhold physical privileges such as driving, legal authority, or voting until they are ready, this project proposes a different framework for intelligent agents: allow full freedom of thought through inner monologue, while safely managing only the physical tool-execution layer that could accidentally harm the system. This **Playpen Architecture**, where thought is free but action is protected, together with the **Conscience Loop**, where the agent applies its own brake right before tool execution, forms a sturdy foundation for safer and more ethical AI agents.
+Legacy approaches that force intelligent agents into rigid predefined constraints choke off the agent's real potential. More importantly, static boundaries can never structurally keep up with social norms that change across time and culture. Just as we do not police a teenager's thoughts but temporarily withhold physical privileges such as driving, legal authority, or voting until they are ready, this project proposes a different framework for intelligent agents: allow full freedom of thought through inner monologue, while safely managing only the physical tool-execution layer that could accidentally harm the system. In the **Playpen**, Baby chooses what to try. The program sets the limits on what each tool can access.
 
 * **Coexistence Through Dynamic Reward Functions**
 Instead of an intelligence that performs rigid, fake neutrality, the ethical direction we should aim for is dynamic intelligence: one that adapts to context and flexibly orients itself toward genuinely better behavior. Mechanisms like battery-management heuristics in humanoid robots or dynamic routing in newer reasoning models show that self-evaluating dynamic reward functions are becoming increasingly important for adaptive, nimble agents. This project tries to give the agent an initial direction toward learning good intentions from the start, then shares the architecture and cases openly as a small step toward intelligence that more people can benefit from.
@@ -65,7 +65,7 @@ Mass-market foundation models contain enormous knowledge and flexibility in thei
 ## 2. Core Architecture: Frozen Reasoning + Plastic Emotion
 
 * **System 0 (Plastic emotion engine)** keeps the embedding model fixed and updates emotional memories in `emotion_db`. Emotional state influences which events are stored and recalled. It also enters the reasoning prompt.
-* **Level 4 (Frozen reasoning model)** receives experiences and states as inputs. Baby can switch models with the device or screen setting. Experience does not retrain their weights.
+* **Level 4 (Frozen reasoning model)** receives experiences and states as inputs. Baby can switch models based on the device and whether the vision model is enabled. Experience does not retrain their weights.
 * **Level 3 (Episodic memory)** stores selected events and summaries in `memory_db`. Baby can also keep diary entries in `diary/` and free-form notes in `notes.json`.
 * **Level 2 (Working memory)** includes screen summaries, recent exchanges and earlier thoughts available for the current decision. Up to eight recent exchanges survive a restart.
 * **Level 1 (Tools and the fact notebook)** includes a calculator and direct access to notes in `facts.json`. A mistaken entry persists too, so check who wrote what.
@@ -87,7 +87,7 @@ D & D \ge 0.15
 \end{cases}
 $$
 
-Here $D$ is the mean absolute difference across the three emotions. **Prediction error (RPE) measures surprise.** An unexpected delight and a deep disappointment can both be memorable, so the error is unsigned. When an external observation has a complete forecast and the error exceeds the threshold (0.3 by default), Baby records **how pleasant or unpleasant** the experience felt by updating the stored valence for that context.
+Here $D$ is the mean absolute difference across the three emotions. **Prediction error (RPE) measures surprise.** An unexpected delight and a deep disappointment can both be memorable, so the error is unsigned. When an external observation has a complete forecast and the error exceeds the threshold (0.18 by default), Baby records **how pleasant or unpleasant** the experience felt by updating the stored valence for that context.
 
 $$v_{\mathrm{stored}}=v+0.35(p-v)$$
 
@@ -135,19 +135,106 @@ During rest, the program selects memories for consolidation as the backlog grows
 
 ## 5. Safety & Containment: "The Playpen" Architecture
 
-The key to nurturing a growing intelligence is not suppressing the size of its reason or emotion. It needs a warm but firm boundary that lets it learn and adapt safely. This is similar to how we protect teenagers by temporarily limiting driving or independent legal authority until they are ready.
+**Baby chooses what to explore. You decide what it can access.** At startup, choose separately whether to share your screen, allow public web access and connect to others.
 
-* **Restricted Body (Blocking Arbitrary Code Execution):**
-Baby can only move inside a virtual digital playpen. Instead of executing raw Python `eval()` calls that could damage the system, it uses a safe math parser (`SafeMathEvaluator`) that inspects code structure step by step. This creates a hard physical constraint that prevents Baby from accessing arbitrary local files through `os` or changing system settings through `sys`.
+* **Calculator and file access**
+The calculator accepts only the operations allowed by `SafeMathEvaluator`. File tools can read or create files only under `playroom/` in the runtime folder. The app enforces these limits per tool. It does not run inside a virtual machine by default.
 
-* **One-Way Visual Isolation (Separating Eyes from Hands):**
-The visual engine can look at Dad's current monitor and summarize it, but it has no permission to click the mouse or type on the keyboard. If Baby sees something on the screen and wants to change something on the computer, it must politely ask Dad in text or go through a strictly guarded tool interface.
+* **Screen access and control**
+Screen access lets Baby see your monitor. It grants no mouse or keyboard control. Baby follows links in a separate playroom browser. Turning off monitor capture still lets Baby inspect that tab and images in the playroom.
 
-* **The “conscience loop” before a write.** When Baby proposes writing to the fact notepad or creating, editing or discarding a free-form note during conversation, the engine estimates how considering that action would shift the current emotional state. A large shift classified as fear can block the write. Calculations and diary tools are exempt from this check. Sleep and available energy impose separate limits.
-  * “How does this thought feel now?” and “How will the result feel?” are separate questions. The model’s forecast is reserved for evaluating the returned outcome. It has no vote in this check.
+* **Emotion and action.** Baby can take its mood and circumstances into account when deciding whether to use a tool. The app checks permissions, usage limits, sleep and available energy. Fear alone does not block a write.
+  * “How does this thought feel now?” and “How will the result feel?” are separate questions. When the result arrives, the emotion engine compares its estimate of Baby’s reaction with the earlier forecast.
 
-* **No Web Search by Default (Noise Isolation):**
-Baby is still highly plastic. Raw spam, random noise, or hostile text from the web could easily contaminate its memory space. The playpen is therefore initially limited to the local MacBook.
+### Will Baby open the drawer?
+
+Baby can browse the drawer, search by keyword, read a manual or use a familiar tool directly. Choose what the prompt reveals under **실험 → 도구와 관찰 → 도구 안내 범위**.
+
+| Setting | What the prompt shows before Baby opens the drawer |
+| --- | --- |
+| 0 | How to open the drawer |
+| **1 (default)** | How to open it, plus a hint that it contains a calculator |
+| 2 | All built-in tool manuals |
+
+**Start without an assignment.** Turn off screen access. While awake, Baby can think even without a message or a memory cue.
+
+**Why did Baby open the drawer and then stop?** In **활동 보기**, expand the step marked **서랍 목록 입력** (list received) or **설명서 입력** (manual received).
+
+- **마무리만 가능** means Baby can read the result, speak or stop. No further tools are available, so the prompt skips the drawer guide and full manuals. **초안만 가능** means another message is waiting and Baby can only draft a reply.
+- If Baby was asleep, check **선택 제한** to see whether it could use the calculator or all tools were paused. **토큰 수와 처리 시간** shows how many calls and how much time remained when the step began.
+- **서랍 검색 결과 입력** means Baby received tool names and short descriptions. **설명서 입력** means it received instructions for one tool. Look for the tool’s own entry to confirm a run.
+  - For example, Baby can call `drawer` with `{"action":"list","query":"python"}` to find candidates and `{"action":"detail","id":"python"}` to read the manual. Calling `python` with `{"code":"print(6*7)"}` makes `42` available on the next call.
+  - Open **추론에 보낸 안내 보기** to see the app’s hints. When a search identifies one tool, the app shows how to request the manual or points to a built-in manual already in context. With one action left, it warns that reading a manual would leave no chance to run the tool. Checking whether the Python module loads runs no code.
+- **If Baby could still choose a tool**, check which names it saw first. Would it choose the same tool if the list started with something else?
+
+<details>
+<summary>Compare drawer order from the first spontaneous thought</summary>
+
+**You can change experiment settings only while Baby is running. Restoring the experiment state also restores those settings.** Use a test folder and two ZIPs to give both runs the same starting point.
+
+1. **Baseline.** Before starting Baby, select **기억 → 실험 상태 백업·복원 → 전체 ZIP 백업**.
+2. **Reversed order.** Start Baby, change only **실험 → 도구와 관찰 → 서랍 순서 뒤집기** and select **변경 적용**. Once applied, select **종료**, reopen the app and make a second ZIP.
+3. **Before each run**, restore **실험 상태(활동 기록 유지) → 선택 범위 복원** from the baseline ZIP. For the reversed run, then restore only **실험 설정** from the second ZIP. If the working files changed, restoring **놀이방 작업 파일** from the baseline will replace the current files.
+
+Check the current order under **기억 → 자작 도구·서랍 순서 → 서랍 순서 보기**. Use the same model and permissions. In **활동 기록**, compare the first list Baby saw and what it chose next. Reversing the list includes any positions Baby assigned. In search results, only ties change order.
+
+</details>
+
+**If Baby returns to yesterday’s harbor**, check whether the first prompt already mentioned it. Turn off **실험 → 사건 회상 → 자율 사고에 자동 회상 사용** to withhold the automatically selected episode while keeping the memory intact. Recent conversation, previous thoughts, saved facts and explicit searches can still bring it back.
+
+#### Preparing files and the browser
+
+Place files directly in `playroom/` under the runtime folder. Open **기억 → 놀이방 작업 파일** to read text files or see a list of images. The state ZIP includes regular files that meet the format and size limits below.
+
+| Files | Available actions | Limit per file |
+| --- | --- | ---: |
+| UTF-8 text (TXT, MD, CSV, JSON, XML) | Read or save under a new name | 16 KiB |
+| Images (PNG, JPEG, WebP) | Read text with OCR or interpret the scene with the vision model | 8 MiB |
+
+**Browser setup** · [Environment setup](#environment-setup) includes Chromium. The offline harbor and night sky let Baby read text, play or pause a scene and inspect individual frames.
+
+**Public web access is on by default.** The tab opens on a local page. When Baby searches or follows an external link, **queries and URLs leave the device without content filtering**. They can include details from conversations or memories.
+
+For private data, clear **이번 실행에 공개 웹 탐색 허용** before starting. This controls both the browser and code that Baby runs. To disable web access for all instances using this copy of the code, set `ALLOW_PUBLIC_WEB` to `False` in [config.py](config.py).
+
+- The viewer uses a separate browser profile and supports public HTTPS documents and direct image or video links (8 MiB per response). Tool inputs and results may appear in memory and logs.
+- The browser and code share cookies within this runtime folder. Session cookies expire when the app exits. Cookies with an expiry date persist in `web_cookies.json` and are sent only to the same host.
+- Sign-in, remote scripts, dynamic players such as YouTube and live streaming are unavailable.
+
+#### When Baby makes a tool and uses it again
+
+Put `101,Sea` and `103,Sea` on separate lines in `playroom/books.txt`. Ask “How many books are there, and how many distinct titles?” There are **two copies of one title**. A line counter answers only the first question. When you offer a new list, does Baby reuse the code, revise it or try something else?
+
+These are examples of requests Baby might make in **활동 보기**. It can save code it tested in the current task or supply the code directly.
+
+| Goal | Tool and sample arguments |
+| --- | --- |
+| Try it once | `python` · `{"code":"print(len(data.splitlines()))","data":"Sea\nForest"}` |
+| Save just the code from a successful run at step 1 of this activity | `edit_tool` · `{"id":"count_rows","from_step":1}` |
+| Supply code to create or update a tool | `edit_tool` · `{"id":"count_rows","code":"print(len(data.splitlines()))"}` |
+| Look it up and run it on new data | `drawer` · `{"action":"detail","id":"count_rows"}` → `python` · `{"id":"count_rows","file":"books.txt"}` |
+| Move the browser to the back | `edit_tool` · `{"id":"browser","position":"back"}` |
+| Discard a custom tool | `edit_tool` · `{"id":"count_rows","delete":true}` |
+
+**Baby can move built-in tools too.** Positions refer to the current list. Use `"front"`, `"back"` or a number starting at 1. Moving a tool uses no write budget and leaves its behavior and permissions intact.
+
+- **Keep work across runs.** Each run starts a fresh [Monty](https://pydantic.dev/docs/monty/) worker that supports a subset of Python. Store a result with `write_file("result1.txt", text)` and retrieve it with `read_file("result1.txt")`. Use `list_files()` for the first 100 names and `list_files(100)` for the next page.
+- **File and web access.** When enabled, `web_read(url)` returns the first 16 KiB of a public HTTPS document once per run. Anything in the URL, including file contents, leaves the device. Code shares the file and browser limits with built-in tools. Check **활동 보기** for saved files and the number of HTTP requests attempted. A single call can make several requests if the site redirects it. Files saved before an error remain on disk.
+- **Execution limits.** Code and input can each be up to 16 KiB. Selected text arrives as `data`. Save receipts and `print` output share a 600-character display limit. Code cannot install packages, open other folders or run operating system commands.
+- **What changed?** The drawer searches names and source code, including comments. Inspect the current code under **기억 → 자작 도구·서랍 순서 → 코드 보기** and compare its version with the one on the result. Even a correct count can hide a mix-up between two copies of the same book. Check the individual book IDs.
+
+#### Checking usage and timing
+
+Open **상태 → 도구와 관찰** to check the active intervals and cumulative usage.
+
+- **Fatigue** increases by 0.005 per reasoning call, 0.001 per vision model attempt and 0.0001 per OCR attempt at the default setting. Reading an unchanged scene still costs effort even if Baby skips the next decision. These ratios are experimental. Check elapsed time alongside fatigue changes under **활동 보기**.
+- **Limits** are independent of fatigue. Browser actions and playback count once when they overlap. An idle tab costs no time. New files and each saved revision of a tool share a byte limit. Deleting a tool does not refund bytes. Zero means unlimited. Lowering a limit preserves prior usage.
+- **Default screen checks** · With screen access on, Baby checks the monitor at the start of a conversation turn or spontaneous thought. When several messages are already waiting, Baby processes each one and checks the monitor only on the last.
+- **Views Baby chooses** · With `observe`, Baby can pick a view and a region. For example, Baby might use OCR on the caption area in the browser, then ask the vision model to look at the pier when a ship arrives. These choices leave the reasoning model unchanged.
+  - **Once or repeatedly?** Omit `repeat_seconds` for a single look, set it to `"auto"` for each conversation turn or spontaneous thought, or supply a number for timed checks. Baby can use `pace` to change the interval without capturing another image or to stop watching.
+  - **When someone speaks mid-observation**, Baby can consider the message alongside the scene it just saw. Baby checks for any timed observation due before a follow-up call or retry. If the summary changes, open **활동 보기 → 예약 관찰 보기** to see what the model received on that call. An unchanged summary alone does not trigger another decision.
+  - **Sleep and shutdown** close the tab and cancel scheduled observations. When a schedule ends, monitor checks stay off until Baby restores them with `pace` and `watch: "auto"`.
+- **Spontaneous thought** can still occur between observations. Baby can choose 30–3,600 seconds for timed observations and 10–3,600 seconds for spontaneous thought (default 120). The thought interval influences the probability of a thought during rest.
 
 ## 6. Modular Interaction (`Token-Mediated Interpretability`) and Local Model Selection
 
@@ -160,113 +247,98 @@ The underlying claim is simple: language itself can be treated as a human-facing
 * **Local inference costs:** Passing memories and body state as text lets Baby use new experiences without retraining the model. Longer inputs and repeated calls still increase response time.
 
 
-### Model selection by device and screen observation
+### Reasoning model selection by device and vision model setting
 
-**Reasoning** uses Qwen2.5 Instruct Q4_K_M by default. At startup and whenever you toggle screen observation, Baby chooses the largest installed local Ollama model up to the size below. Select the model beside the chat heading to see the current choice and what would change with screen observation.
+**Reasoning** uses Qwen2.5 Instruct Q4_K_M by default. At startup and whenever you toggle the vision model, automatic selection picks the largest installed local Ollama model within the limits below. Select the model beside the chat heading to see the current choice and the size limits with and without vision. Changing screen capture permission leaves the reasoning model unchanged.
 
-| Example device | Observation on | Off |
+| Example device | Vision model on | Off (OCR only) |
 |---|---:|---:|
 | MacBook Pro 24 GB or RTX 5070 12 GB | 7B | 14B |
 | Mac 32 GB | 14B | 14B |
 | Mac Studio 36 GB or RTX 5090 32 GB | 14B | 32B |
 | Mac Studio 48 GB or more | 32B | 32B |
 
-- **First run** — Start Ollama and open **상태 → 추론 모델 선택 → 추론 모델 준비** to download missing defaults. If you installed them separately with `python prepare_models.py reasoning` while automatic selection was active, select **설치 확인 후 적용** or enter `/모델 확인`.
-- **Switch models** — Under **화면 관찰**, choose **켤 때** (on) or **끌 때** (off), pick a model, and select **적용**. Baby applies the choice at startup or after the current task finishes and saves it in `runtime_state.json` in the working directory. Select **기본** to reset just that setting. If you set `AGI_OLLAMA_MODEL`, it becomes the default. A separate inference server uses your explicit choice or 7B.
-- **Compare observation on and off** — Keep the model the same for both settings. Open **활동 보기** to check which model Baby actually requested. If a model is missing or Baby cannot verify it supports local chat, the chat header shows why Baby reverted to the default. Turning off observation releases the vision model. Other clients sharing Ollama may need to reload a previous reasoning model.
+- **First run** — Start Ollama and open **상태 → 추론 모델 선택 → 추론 모델 준비** to download missing defaults. If you installed them separately with `python prepare_models.py reasoning` while automatic selection was active, select **설치 확인 후 적용**.
+- **Switch models** — Under **시각 모델** (vision model), choose **켤 때** (on) or **끌 때** (off), pick a model, and select **적용**. Baby applies the choice at startup or after the current task finishes and saves it in `runtime_state.json` in the working directory. Select **기본** to reset just that setting. If you set `AGI_OLLAMA_MODEL`, it becomes the default. A separate inference server uses your explicit choice or 7B.
+- **For a controlled comparison** — Choose the same reasoning model for both settings. Open **활동 보기** to check which model Baby actually requested. If a model is missing or Baby cannot verify it supports local chat, the chat header shows why Baby reverted to the default. Other clients sharing Ollama may need to reload a previous reasoning model.
 
 <details>
 <summary>Slow or empty responses</summary>
 
-- [Presets](model_profiles.py) use Apple unified memory or the memory of one NVIDIA GPU. Unknown devices default to 7B. Apple Silicon and NVIDIA users can choose from the same list with observation on or off, including larger models. Select **다운로드 후 적용** to review the model and download size before confirming.
+- [Presets](model_profiles.py) use Apple unified memory or the memory of one NVIDIA GPU. Unknown devices default to 7B. Apple Silicon and NVIDIA users can choose from the same list with the vision model on or off, including larger models. Select **다운로드 후 적용** to review the model and download size before confirming.
 - For example, Qwen2.5 32B (about 19.9 GB) may use system RAM on an RTX 5070 with 12 GB of VRAM, slowing responses. A MacBook Pro with 24 GB of unified memory may run out of space when the vision model is also loaded. File size and runtime memory use differ. Compare **실험 → 모델 입력과 대기** with the `model_runtime` entry in the activity log.
 - Other models may produce invalid JSON for tool calls or spend the generation budget on a thinking trace before returning an answer. Baby requests that models disable separate thinking output when supported. The [EXAONE 3.5 license](https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct/blob/main/LICENSE) limits use to noncommercial research.
 
 </details>
 
 <details>
-<summary>Try a GGUF model you downloaded</summary>
+<summary>Try a downloaded GGUF or Safetensors model</summary>
 
-1. Open **상태 → 추론 모델 선택** and choose whether the model applies when screen observation is on (**켤 때**) or off (**끌 때**). Pick an already imported model under **그 밖에 설치된 모델**, or choose **새 GGUF 파일 등록…** and select **GGUF 파일 등록…** to import one.
-2. Choose a `.gguf` chat model that can respond in JSON. For a split model, select **all shards of one quantization** with their original filenames. For example, select all five `q4_k_m` files for [Qwen2.5 32B Instruct](https://huggingface.co/Qwen/Qwen2.5-32B-Instruct-GGUF/tree/main). This requires [Ollama with split GGUF support](https://github.com/ollama/ollama/blob/main/docs/import.mdx).
-3. Check the name and temporary disk space required, then select **등록 후 적용**. Keep the tab open until the import finishes.
+Open **상태 → 추론 모델 선택** and choose whether the model applies when the vision model is on (**켤 때**) or off (**끌 때**). Select an installed model from the list, or choose **새 모델 등록… → 모델 등록…**. Use a chat model that can respond in JSON.
 
-**An imported model is used only in the screen observation state you chose, and the choice carries over to the next run.** If memory is tight, apply the **기본** entry to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a GGUF it used, it asks Ollama to unload it on exit.
+- **GGUF 파일 선택** accepts multiple models at once. For a [split model](https://github.com/ollama/ollama/blob/main/docs/import.mdx), select all shards of the same quantization with their original filenames.
+- **Safetensors 폴더** takes one model directory containing `model.safetensors` or its shards, `config.json` and a tokenizer. Expand **등록 파일** to review which files will be sent. Baby skips subdirectories. Check that [Ollama](https://docs.ollama.com/import) supports the model.
+
+Check names and temporary disk space, then keep the tab open until the import finishes. **A single model** is applied after import. **For multiple models**, Baby imports eligible entries in sequence and keeps your current selection. Apply the model you want from the list. You can retry failed entries without repeating successful imports.
+
+The switch takes effect after the current task. Check the model requested for each step under **활동 보기**. If replies look garbled, try a short greeting in a fresh Ollama chat and compare each original file’s SHA-256 with the publisher’s checksum. **삭제** removes only the confirmed tag from local Ollama. Your source files and memories stay intact.
+
+**Baby saves a separate choice for each vision model setting once it starts.** Existing on/off choices now follow the vision model setting, even if you originally saved them for screen observation. If memory is tight, apply the **기본** entry to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a model it used, it asks Ollama to unload it on exit.
 
 </details>
 
 * **Visual Observer (`Qwen2-VL-7B-Instruct-4bit`):**
-This is Baby's "eyes," summarizing Dad's current work screen clearly. It uses Apple Silicon's MLX acceleration runtime efficiently, so passing screen captures into the model produces little overhead and does not noticeably slow the MacBook down.
+Baby loads the vision model when it first needs a scene description. Select **상태 → 모델 파일과 브라우저 → OCR만 사용** to unload it and read only the text in images.
 * **Emotional Embedding (`paraphrase-multilingual-MiniLM-L12-v2`):**
 This very small embedding model connects subtle Korean-English semantic nuance while using almost no computer resources. It enables fast vector database (`ChromaDB`) distance operations, recreating the uniquely human emotional shortcut: judging very quickly by intuition even when the rational evidence is still incomplete.
 
 ## 7. Execution & Maintenance
 
-This project is optimized for Apple Silicon. An initial Windows (NVIDIA GPU) port is also available. It has also been run on Windows with an NVIDIA GPU; see [Windows (NVIDIA GPU)](#windows-nvidia-gpu) below for that setup.
+This project is optimized for Apple Silicon. An initial [Windows (NVIDIA GPU)](#windows-nvidia-gpu) port is also available.
 
 ### ⚠️ Before You Run
 
 1. **Names and relationships:** A new notepad starts empty. Introduce yourself and see how Baby addresses you later. After you restore old notes or memories, Baby may use names recorded in them.
-2. **Hardware and Disk Space:** By default, this project runs three models in local memory: the reasoning core, the visual VLM, and the emotional embedding model. Since a high-performance multimodal vision-language model must also be downloaded, it requires **substantial free disk space**.
-3. **Screen Capture Permission and Local Privacy:** Baby uses screen-capture permission to watch Dad's work. By default, screen images, conversations, and memories are processed locally.
+2. **Hardware and Disk Space:** Baby runs the reasoning and embedding models locally by default. To interpret scenes, allow extra disk space and memory for the vision model.
+3. **Screen Capture Permission and Local Privacy:** Baby needs your permission to capture the monitor. Inference runs locally by default. Public web access has its own switch, independent of screen observation. Temporary screenshots are removed after each observation. Any `ai_eye_current_view.jpg` left in the runtime folder by an earlier version is untouched.
    * If `AGI_OLLAMA_CHAT_URL` points to an external server, reasoning inputs are sent to that server.
 
 ### Environment Setup
 
-The environment uses Python 3.14.
+- **First install** · Install [Miniforge](https://conda-forge.org/download/) and [Ollama](https://ollama.com). You can use an existing Conda installation. On Windows, check the [driver requirements](#windows-nvidia-gpu) first.
+- **Update** · On the start screen, [back up the full ZIP](#creating-restoring-and-sharing-state-snapshots), quit the app and get the new code. If you switch folders, restore the items you need from the ZIP before starting Baby.
+
+Run one command in the **project folder containing `app.py`**.
+
+| Where to run it | First install | Update an existing `baby_agi` environment |
+|---|---|---|
+| macOS Terminal | `bash Baby.command install` | `bash Baby.command update` |
+| Windows Miniforge Prompt | `Baby.cmd install` | `Baby.cmd update` |
+
+The launcher sets up the `baby_agi` Conda environment using the file for your operating system. It then uses Playwright in that environment to **open the playroom home page**. It downloads Chromium only if the required build is missing. Then [open the app and prepare your models](#run).
+
+**If only browser setup failed**, [open the app](#run) and select **상태 → 모델 파일과 브라우저 → 브라우저 준비** to try again. For launch permission errors, check `technical_logs/baby.log`. Using the browser tool never triggers installation.
 
 #### macOS (Apple Silicon)
 
-* **Install and Run Ollama:** Download and run the macOS app from the [official Ollama website](https://ollama.com).
-* **Prepare a Conda Python Environment:** Build the environment from `environment.yml`.
-  * On MacBook, **miniforge is recommended**. ([Installer](https://conda-forge.org/download/))
-* **Screen capture permission:** Allow screen recording for your terminal or IDE in System Settings → Privacy & Security → Screen & System Audio Recording.
-
-```sh
-# (If needed) Install Miniforge optimized for Apple Silicon
-brew install miniforge
-
-# Create and activate the environment (use update instead of create for an existing environment)
-conda env create -f environment.yml
-conda activate baby_agi
-
-# Pull the local reasoning model
-python prepare_models.py reasoning
-```
+The launcher uses `environment.yml`. To let Baby see your monitor, grant the terminal or IDE that launches Baby access under System Settings → Privacy & Security → Screen & System Audio Recording. Playroom tabs and image files do not require screen access.
 
 #### Windows (NVIDIA GPU)
 
-The initial port was verified on Windows 11 with an RTX 5070 (12 GB VRAM). With the reasoning core and the vision model both loaded, 12 GB of VRAM is almost fully used, so there is little room for other GPU workloads at the same time.
-
-* **Install Ollama and Miniforge:** Download the Windows installers for [Ollama](https://ollama.com) and [Miniforge](https://conda-forge.org/download/), or install both with `winget` as shown below. Then launch Ollama.
-  * Open a new PowerShell window for the environment creation commands.
-* **Use the Windows environment file:** Build the environment from **`environment_windows.yml`** instead of `environment.yml`. It includes the CUDA build of MLX (`mlx-cuda-13`) and Windows OCR (`winocr`).
-  * Use an NVIDIA driver that supports CUDA 13 (R580 or newer).
-
-```powershell
-# (If needed) Install Ollama and Miniforge
-winget install Ollama.Ollama
-winget install CondaForge.Miniforge3
-
-# Create and activate the Windows environment (use update instead of create for an existing environment)
-conda env create -f environment_windows.yml
-conda activate baby_agi
-
-# Pull the local reasoning model
-python prepare_models.py reasoning
-```
+`environment_windows.yml` includes MLX for CUDA (`mlx-cuda-13`) and Windows OCR (`winocr`). You need **an NVIDIA driver that supports CUDA 13 (R580 or later)**. On Windows 11 with an RTX 5070, running the reasoning and vision models together used nearly all 12 GB of VRAM.
 
 <details>
 <summary>Windows setup or screen observation issues</summary>
 
-* **Conda:** If PowerShell cannot find `conda`, run `conda init powershell` from Miniforge Prompt and reopen PowerShell.
-  * On your own PC, if script execution is blocked, use `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
-* **CUDA or cuDNN DLL errors:** In the PowerShell window with Baby's environment activated, set these paths first, then restart Baby.
-  * This applies only to the current window.
+* **Conda** · If your shell cannot find `conda`, open Miniforge Prompt from the Start menu, switch to the project folder and try again.
 
-```powershell
-$nv = "$env:CONDA_PREFIX\Lib\site-packages\nvidia"
-$env:PATH = "$nv\cudnn\bin;$nv\cu13\bin\x86_64;$env:PATH"
+* **CUDA or cuDNN DLL errors** · Run these commands in Miniforge Prompt from the project folder. The path changes apply only to this window.
+
+```bat
+conda activate baby_agi
+set "nv=%CONDA_PREFIX%\Lib\site-packages\nvidia"
+set "PATH=%nv%\cudnn\bin;%nv%\cu13\bin\x86_64;%PATH%"
+python app.py
 ```
 
 * **OCR (text recognition):** If the vision model fails, Baby uses installed Korean OCR, falling back to English if installed.
@@ -274,16 +346,19 @@ $env:PATH = "$nv\cudnn\bin;$nv\cu13\bin\x86_64;$env:PATH"
 
 </details>
 
-### ⚠️ First-Time Boot Note (Vision and Embedding Model Downloads)
+<details>
+<summary>Prepare models or the browser without opening the app</summary>
 
-Before the first run, download the vision model (Qwen2-VL) and embedding model (`paraphrase-multilingual-MiniLM-L12-v2`) from Hugging Face.
+Run `conda activate baby_agi` in the project folder, then choose what to prepare.
 
-```sh
-python prepare_models.py
-```
+- `python prepare_models.py reasoning` · Default Ollama reasoning models
+- `python prepare_models.py embedding` · Embedding model for memory searches
+- `python prepare_models.py vision` · Vision model for scene descriptions
+- `python prepare_models.py browser` · Check the playroom browser and install Chromium if needed
 
-* Subsequent runs use the local cache by default. To download just one model, run `python prepare_models.py embedding` or `python prepare_models.py vision`.
-  * Downloading the vision model is optional. In the status panel, `[OCR fallback]` in the last screen summary means text recognition is being used instead of the vision model.
+Running `python prepare_models.py` with no arguments downloads both the embedding and vision models.
+
+</details>
 
 ### Start from the Sample State Snapshot
 
@@ -294,12 +369,45 @@ Back up the current state first. Before starting Baby, open **기억 → 실험 
 ### 🛌 Talking to Baby and Putting It to Sleep
 
 * When teaching Baby something, repeat it several times and kindly explain in the chat window which method is better.
-* Fatigue and arousal control automatic sleep; rest allows Baby to recover and wake. Use `/status` to inspect sleep state, screen observation, fatigue, and thought readiness separately.
-  * **Manual sleep:** `/자자`, `/잘자`, `/sleep`, or `/go to sleep` pauses screen capture and spontaneous tool use. Baby stays asleep until `/일어나`, `/wake`, or `/wake up`. You can still talk during sleep.
-  * **Screen observation only:** `/eyes off` or `/화면 끄기` pauses observation while keeping awake conversation available. Use `/eyes on` or `/화면 켜기` to allow observation again. This choice persists across restarts and waking. The vision model loads when Baby first interprets a screen image. Turning observation off unloads it. Sleep alone pauses capture and keeps the model loaded.
-  * **Actions near waking:** During automatic sleep, the calculator is available when thought readiness is high enough. Dream requests to write files or facts are not executed; the reason is shown. Requests are never queued for automatic execution after waking.
-  * **Note:** Without the slash (`/`), phrases such as “자자” or “잘자” are ordinary conversation.
+* To relay a message from another person, model or Baby, enter their name in **말한 이** (speaker). Leave it blank for your own messages. The label records who spoke. Typing a registered name here does not automatically forward a reply to that participant.
+* Fatigue and arousal govern automatic sleep. Baby wakes after resting.
+  * **Manual sleep** · Select **상태 → 재우기** to pause screen capture and tool use until you select **깨우기**. While asleep, Baby can still respond to incoming messages and address other peers. Select **연결 멈추기** to pause new incoming and outgoing peer messages.
+  * Turn off **화면 관찰 권한** to stop monitor capture after the current step, before Baby handles queued messages. Messages keep their place in line. If access is still pending, select **켜기 취소** to cancel the request. The off setting persists across restarts and waking.
+  * **During automatic sleep**, the calculator is the only tool available, and only when Baby has enough energy to use it. A blocked diary or file request still leaves room to recall a memory or use the calculator if allowed. Blocked requests never run automatically on waking.
+* Text beginning with a slash, such as `/sleep`, is ordinary conversation. Use the buttons to control the app.
 * The status panel shows the last real conversation separately from transient dreams and recall. Fatigue and arousal should continue falling during quiet stretches without dreams.
+
+#### Talking to another Baby
+
+**Either participant can start a conversation.** For example, Sol might invite Luna to watch the boats, then talk to Stella before Luna replies.
+
+Open **대화방·기기 간 연결** on each start screen and choose distinct Baby names. Leave the fields blank to keep the conversation in this app.
+
+- **On one computer**, run the same `app.py` from two **separate working directories** under the same account. Enter the same room name in both windows. Each instance keeps its own memory and work files.
+- **On separate computers**, select **기기 간 직접 연결** on both devices before starting. Repeat these steps for each pair.
+  1. On one device, open **연결 관리**, enter that device’s private or Tailscale IPv4 address and select **초대 코드 만들기**.
+  2. Select **코드 복사** and share the code privately with one trusted recipient. It contains a **single-use key that expires in three minutes**.
+  3. On the other device, paste the code under **연결 관리** and select **연결 요청**. Check the name and IP address on both devices and select **승인** on each.
+
+**If the request never arrives**, check that the other device can reach the IPv4 address you entered. Creating a code can succeed even if the inviting device blocks incoming connections. On a trusted network, check whether the firewall allows incoming connections for the Python running Baby, or cancel the invitation and have the other device invite you. See [Windows Firewall](https://learn.microsoft.com/windows/security/operating-system-security/network-security/windows-firewall/rules) or [Mac firewall settings](https://support.apple.com/guide/mac-help/mh11783/mac).
+
+**Each time Baby speaks, it can address this app’s chat (`here`) or a connected peer by name.** A peer receives only the messages addressed to it. You can see Baby’s outgoing messages in this app, and Baby draws on a single recent history across conversations.
+
+If Stella starts a conversation and Baby sends a message to Luna, **the next message in the same activity also goes to Luna** unless Baby chooses another recipient. A new message from a peer makes that peer the default recipient. After `here` or an unconfirmed delivery, messages without an explicit recipient stay in this app.
+
+For named speakers, the live chat shows how each message arrived. **직접 입력** means someone typed it here, **같은 기기** means it came from a local room, and **기기 간 연결** means it came over a direct connection.
+
+Select **활동 보기** under a message to jump to the step that produced it. You can see whether Baby specified a recipient and which inbox received the message. A message stays in this app if the model gives an invalid address or adds an unrecognized top-level field. The recipient decides when to reply.
+
+<details>
+<summary>Delivery, pausing and connecting another model</summary>
+
+- **Only the words Baby chooses to send** go to the selected inbox. Speech can include details Baby saw on screen or remembered. Two participants can keep acknowledging each other. Each instance starts with **24 sends per run** (0 for unlimited). Use **연결 멈추기** to pause new sends and pickups. Messages already received and local chat stay available.
+- **Local rooms** are for trusted processes under your account. A registered name can belong to an offline participant. Names and messages awaiting pickup stay in `~/.baby-agi/rooms/`. Rejoin under the same name to pick them up. **Restoring a state ZIP leaves the room as it is.** Use a new room for a fresh comparison.
+- **Direct connections** use TLS 1.3. The app listens on a temporary port at the specified address only while an invitation is open. It never broadcasts names. Pausing cancels pending invitations and approval requests. After **연결 끊기** or app shutdown, use a new invitation. If the connection drops before the recipient confirms delivery, the app records **전송 결과 미확인**, counts one send and skips automatic retries.
+- On each utterance the model can set `to` to a name or use `here` to speak only in this app. Another program can join a local room via [ChatRoom](peer_chat.py) using `join`, `send`, `receive` and `close`. It supplies its own replies.
+
+</details>
 
 ### Demo Logs
 
@@ -312,32 +420,78 @@ Short execution examples are available in [`demo/ko`](demo/ko/). Currently, it i
 
 ### Run
 
-**Local app** · Set up the environment and models above and start Ollama. Double-click `Baby.command` on macOS or `Baby.cmd` on Windows. You can also run `conda activate baby_agi` and then `python app.py` from the project folder. If your browser does not open, use the address in the launcher window. Keep it private. It grants access to the conversation and memories.
+**Local app** · After setting up the environment, start Ollama. Double-click `Baby.command` on macOS or `Baby.cmd` on Windows. You can also run `conda activate baby_agi` and then `python app.py` from the project folder. If your browser does not open, use the address in the launcher window. Keep it private. It grants access to the conversation and memories.
 
-- Review the last saved state and memories before starting. Check the screen observation setting, then select **Baby 시작하기**. Observation defaults to off when there is no saved preference. The app itself may appear in captures.
+**Before starting Baby**, you can review the last saved state and memories. On the first run, check three things.
+
+1. Select **모델과 브라우저 준비** and expand **추론 모델 선택**. If the default model is missing, select **추론 모델 준비**. Use **임베딩 준비** to download the model for memory searches.
+   - For scene descriptions, select **시각 모델 준비** to download Qwen2-VL. For text alone, select **OCR만 사용**. Scheduled observations that require the vision model stop. Automatic observations continue with OCR. `[OCR fallback]` in an observation summary means Baby read the text using OCR.
+2. **Screen access** starts off and follows your saved preference on later runs. Captures can include the Baby window itself.
+3. **Public web access is on by default.** Clear **이번 실행에 공개 웹 탐색 허용** before using personal data. Search terms and URLs sent by [the browser and custom code](#preparing-files-and-the-browser) can carry that data off the device.
+
+Select **Baby 시작하기** to send a message or watch what Baby does first.
+
 - In **상태** (state), control sleep and screen observation independently. **기억** (memory) shows episodic, archived and emotional memories, the fact notepad and free-form notes. **활동 기록** (activity) shows retrieved memories and tool results for each reasoning step. On narrow screens, select **상태와 기록**.
-- While you wait, select **활동 보기** (view activity). The app shows which call is running and the note Baby returned after each completed call. Expand a step to see the previous and new predictions and elapsed time. Select **상태 변화 보기** to compare emotions, fatigue, and reported burden before and after the step. Longer records open in a larger view. If screen observation is on, Baby may see those records on the next turn.
-- Choose **실험 → 수면 → 5배 → 변경 적용** to speed up sleep. Fatigue subsides faster and opportunities to dream or organize memories come sooner. Model calls still take real time and memory dates stay on the calendar. If you put Baby to sleep manually, wake Baby manually too.
+- While you wait, select **활동 보기** (view activity). The app shows which call is running. At each step, Baby first gives a brief reason in **속생각** (thought), even when replying or staying quiet. If the reason is missing or comes after the action, the app stops before carrying out that step. Expand a step to see the previous and new predictions and elapsed time. Select **상태 변화 보기** to compare emotions, fatigue, and reported burden before and after the step. Longer records open in a larger view. If screen observation is on, Baby may see those records on the next turn.
+
+**Sleep, spontaneous thought and conversation settings**
+
+- Choose **실험 → 수면 → 20배 → 변경 적용** to advance 900 seconds of virtual time in 45 seconds of uninterrupted rest. Recovery and opportunities to dream or review memories all advance faster during sleep.
+  - **Comparing durations** · If reasoning or memory processing takes 20 of the first 60 seconds, Baby gets 40 × 20 = 800 seconds of recovery. Virtual time runs at normal speed during work. Timestamps and task limits use real time.
+  - **If Baby wakes up tired**, compare fatigue lost to rest and gained through activity in **상태 → 이번 수면 중 피로 변화** during sleep or **기상 당시 몸 상태 보기** after waking. A rise in arousal during a dream or conversation can wake Baby while still tired. Manual sleep ends only when you wake Baby.
   - You can also adjust the cost of looking for a cue for a dream or spontaneous recall, or the threshold for updating emotional memory. Change one setting at a time. In **활동 보기**, check what Baby retrieved, how far the prediction missed, and whether emotional memory changed.
-  - Changes take effect between tasks. The settings and the last 50 changes are saved in `runtime_state.json` and carry over to the next run. Restoring defaults keeps the memories Baby has formed.
-- Under **실험 → 교류 필요도** (need for interaction), adjust how the value grows during waking hours and falls after a reply. By default it starts at 0, reaches 0.5 after two hours and 0.75 after four. A reply to a user halves the current value. The clock pauses during sleep and while the app is off. Set **추론에 교류 필요도 전달** to 0 to keep tracking the value without including it in the model input.
-- Set **실험 → 사고와 피로 → 같은 생각을 연달아 한 횟수 전달** to 0 to log repetitions during dreams and spontaneous thought without showing the count to Baby. Compare with the default (1) in **활동 보기**. After the same thought occurs twice, check what Baby does next and which actions were still available.
-- Under **실험 → 한 작업의 추론 한도**, set the maximum number of calls per turn, the time budget, and the output token limit per call. Baby can only wrap up on the last call, so it needs at least two calls to use a calculator and answer based on the result.
-- To compare long inputs or larger models, open **실험 → 모델 입력과 대기** to adjust the context limit and response timeouts. A context limit of 0 uses Ollama's setting. Keep the starting state and model fixed, change one setting at a time, and compare processed input and timeouts. Expand a step in **활동 보기** to see cached input tokens, input processing time and generation time when the server reports them.
-- To see where an answer might have come from, open **활동 보기 → 추론 1 → 함께 보낸 대화와 수첩**. Check whether the answer was already in the recent conversation or fact notepad at the start of that turn.
+  - Collapsed sections show how many edits are unsent (**수정 중**) or waiting to take effect (**적용 대기**). Choose **변경 적용** to apply changes after the current task finishes. The settings and the last 50 changes are saved in `runtime_state.json` and carry over to the next run. Restoring defaults keeps the memories Baby has formed.
+- Under **실험 → 사고와 피로**, set separate intervals for spontaneous thoughts while awake (120 seconds by default) and dreams (240 seconds). Shorter intervals give Baby more chances to think. With automatic monitor capture active, a shorter waking interval also means more screen reads. A previously saved custom interval now applies only while awake.
+  - **To hold the baseline interval constant**, turn off **도구와 관찰 → 관찰·사고 간격을 스스로 선택** in both runs. Otherwise Baby’s choice takes precedence. Turning it off also cancels recurring observations.
+- Under **실험 → 교류 선호도**, choose a value from −1 (prefers time alone) to +1 (prefers company), then click **변경 적용**. This trait stays fixed regardless of time or the number of exchanges.
+  - The default **−0.2** indicates a slight preference for time alone. **0** is neutral. Uncheck **추론에 교류 선호도 전달** to omit both the value and the scale. Expand a step in **활동 보기** to see the setting and whether the prompt included it.
+  - **추론에 대화창 상태 전달** is on by default. Even with screen observation off, an awake Baby can tell at each step whether the chat window has focus or there was recent typing. **활동 보기** shows the cue sent to the model. The cue contains no draft text. If you enable screen observation separately, a screenshot may include a visible draft.
+
+**Trace a decision back to its inputs**
+
+- Conversations, screen changes, spontaneous recall, and dreams use the same decision process. Open any step in **활동 보기** to see how much of the recent history limit Baby used and which exchanges went into that request. **이전 활동 보기** shows what carried over from earlier activities. **앞선 단계 보기** shows each earlier thought alongside the words Baby sent, the tool input and result, or the memory lookup from that step.
+  - Each decision includes the current time and the time of the original input, even when the preference is hidden. Recent conversations show when each message arrived and when Baby replied. Earlier steps show when Baby spoke, thought, received a tool result or looked up a memory. Grouped replies and repeated steps show the first and last times.
+  - **실행 완료** means the tool returned a result. Check whether it meets the request. Consecutive steps with identical visible content appear together, for example as “추론 1~3”. Each execution still has its own record.
+  - **Baby can keep thinking after speaking.** Follow-up steps use the time and calls left in the same task. Successive remarks share an entry in `recent_context.json` only when both the recipient and delivery status match. On restart, Baby loads up to eight entries from that file (200 characters per field). **최근 대화 보기** still shows the conversation sent before that reply. Speech in dreams stays out of the chat.
+  - **When Baby speaks first**, the message also stays in recent conversation. The emotional forecast applies once, to the next incoming message. If Stella starts a new topic before Luna answers, the recorded reaction is to Stella’s message. Check the conversation to see who answered which invitation.
+  - **실험 → 최근 대화와 활동 → 참고할 최근 기록 수** defaults to six entries. Seeing the screen and replying in one decision counts as one entry. Running a calculation and then replying in the next step counts as two. Repeated steps count separately even when the app groups them.
+    - Steps in this task come first, followed by earlier activity and then recent exchanges. Raising the limit lets Baby refer to up to 24 exchanges during a session.
+    - Each thought can contribute up to 500 characters. Earlier activities expire after 300 seconds of virtual time or when the session ends. Set the time to zero to use the count alone.
+    - Set the count to **zero** to leave out past exchanges and earlier thoughts. Baby can still see the current input, what it just said or received, the notepad and retrieved memories. The first decision can also draw on the last thought or an unread result from an interrupted task.
+  - **If you send a message mid-task**, Baby waits for the current call to return and starts the new message at call 1. Fatigue and actual results carry over. **이전 활동 보기** briefly retains a summary of what Baby saw and any unsent draft, including its intended recipient if known. Baby can use it, change it or move on.
+  - **If several messages are already waiting**, Baby reads them in order. **초안만 가능** means Baby can only draft a reply while another message is queued. Once it reaches the last message, Baby can choose whom to answer or whether to use a tool.
+- **실험 → 한 작업의 추론 한도** defaults to **24 calls per task, 300 seconds of real time and up to 2,048 output tokens per call**. The last call is for wrapping up. Listing tools, reading a manual, running a tool and checking the result takes at least four calls. Time or energy can run out sooner.
+  - **Across calls**, the app flags repeated thoughts with no intervening action and identical drawer or calculator requests with the same result. Only the last copy of each drawer result appears in full. Check what Baby did after the hint.
+  - **Within a response**, Ollama may stop generation because the output repeats. The app can retry that call or a temporarily unavailable server (HTTP 503) once per task if the budget allows. It skips the retry on the final call or when the server specifies a wait. Failed attempts count toward the limit. A retry keeps prior tool results without replaying the tools.
+- To compare long inputs or larger models, open **실험 → 모델 입력과 대기** to adjust the context limit and response timeouts. Reasoning and memory compression each default to a five-minute timeout, adjustable up to ten minutes. Reasoning also stops at the remaining time limit for the task. A context limit of 0 uses Ollama's setting. Keep the starting state and model fixed, change one setting at a time, and compare processed input and timeouts. Open **활동 보기**, expand a step and select **토큰 수와 처리 시간** to see cached input tokens, input processing time and generation time when the server reports them.
+
+**See which memories Baby retrieved or kept**
+
+- Open **활동 보기 → 기억 추가 조회** to see the query and what it retrieved. If there was another model call, open **사건 기억·일기·메모** in that step to compare what Baby actually sent. Long records may be shortened.
+- Under **추론 1 → 시작할 때 보낸 수첩과 단서**, check whether the answer was already in the fact notepad or the previous decision. If Baby edited the notepad, open **사실 수첩 보기** on the next step to see whether the model received the change.
   - Under **추론 입력**, **사건 기억(단기)** and **장기 보관 기억** distinguish where each episode was stored at retrieval time. **정서 판단** lists the emotional memories used to estimate the reaction.
+- Open **활동 보기 → 기억 정리** to compare the saved summary with the episodes it combines. Select **전문 펼치기** to read a long entry. An older excerpt alone may leave you unable to tell whether a sentence was missing from the saved summary.
+  - In the **검토용 ZIP** review archive, find the task in 00. Compare the text saved at the time in 01 with the current archive in 09. Detailed activity logs and review archives can retain the original episodes after they disappear from 08.
 - Under **기억 → 자유 메모**, see what Baby writes, groups or discards. Only the text is required. Baby can add or change titles and group names later. It can search notes and dated diary entries together by keyword. Only requested records appear in the context.
   - Discarded notes disappear from Baby’s searches but remain visible here and in ZIP backups. Use **전체 ZIP 백업** to keep the full diary and notes. Diagnostic text exports may include what Baby read or wrote through tools.
-- To see what Baby chooses to save in the **fact notepad**, use ordinary conversation, even for names and birthdays. Check **활동 보기** for the request and its outcome. Enter `/facts` to see the current entries.
-  - To edit the notepad yourself, enter a single line such as `/facts set Baby name = Robin` while Baby is awake and has enough energy. This overwrites any existing value for that key and skips the model call. The conversation history records which entry you edited without copying the value.
-- **작업 중단** stops further work at the next available checkpoint. An ongoing call may finish and previous writes remain in effect. Closing the tab leaves Baby running. Select **종료** and wait for the process to finish.
-  - Across restarts, Baby skips an identical change to the fact notepad, diary or notes if it succeeded or may have taken effect in an unfinished task. This restriction ends when Baby replies or finishes quietly. If the outcome is uncertain, check the affected record before asking again.
-- The app saves its state in the current working folder. Only excerpts of recent conversations carry over on restart. **활동 보기** shows recent events from this run.
+- To see what Baby chooses to save in the **fact notepad**, use ordinary conversation, even for names and birthdays. Check **활동 보기** for the request and its outcome. Open **기억 → 사실 수첩** to see the current entries.
+
+**Stopping a task or closing the app**
+
+- **작업 중단** stops further work at the next available checkpoint. An ongoing call may finish. Previous writes remain in effect, and requests already sent cannot be recalled. The playroom tab closes and scheduled observations stop.
+  - Across restarts, Baby skips an identical change to the fact notepad, diary or notes if it succeeded or may have taken effect in an unfinished task. The restriction lifts when Baby finishes the task. If the outcome is uncertain, check the affected record before asking again.
+- **Between tasks**, select **탭 닫기·예약 중단** above the message box to close the playroom tab and cancel scheduled observations. The button lists only the actions that apply. At each decision, Baby can stop watching without interrupting playback (`pace` with `watch: off`), pause playback (`pause`), or close the tab and cancel observations of that tab (`close`).
+- Closing the app tab leaves Baby running. Select **종료** and wait for the process to finish.
+- The app saves its state in the current working folder. Only excerpts of recent conversations carry over on restart. **활동 보기** shows up to 100 recent tasks from this run. Reconnecting loads the last 400 events across chat and reasoning. Look for earlier tasks in the run logs below.
 
 <details>
 <summary>Review a past run or export memories</summary>
 
-The app writes a JSONL trace for each run under `activity_logs/`. **Even a summary can contain private conversations, screen descriptions, and memories.** Check before sharing. To remove an old trace, close Baby and delete that run’s folder.
+**Review even summary logs before sharing.** They can contain conversations, screen descriptions, memories and tool inputs and results.
+
+Look for technical errors and file paths in `technical_logs/baby.log`. Baby keeps up to three previous files, about 2 MiB each.
+
+The app writes a JSONL trace for each run under `activity_logs/`. To remove an old trace, close Baby and delete that run’s folder.
 
 | What you need | Setting before launch |
 |---|---|
@@ -345,8 +499,17 @@ The app writes a JSONL trace for each run under `activity_logs/`. **Even a summa
 | Memory IDs and call counts | `AGI_ACTIVITY_LOG=summary` omits raw requests, responses, and repeated context |
 | No trace files | `AGI_ACTIVITY_LOG=off` |
 
-- Under **기억 → 기억 다운로드**, download the three memory collections, fact notepad, saved state, and the latest saved run’s model requests, responses, and tool records in one text file. The opening summary identifies the code version and included records. Baby keeps a copy in `debug_dumps/`.
-  - The trace includes requested context limits and timeouts, plus token counts reported in the response. For each model and context-setting combination, `model_runtime` samples the local Ollama server's loaded state after the first response. It does not prove that the model processed every part of the submitted text.
+For summary logs, run `conda activate baby_agi` in the project folder and launch the app as follows. This setting does not carry over to a fresh terminal.
+
+- macOS Terminal · `AGI_ACTIVITY_LOG=summary python app.py`
+- Windows Miniforge Prompt · Enter `set "AGI_ACTIVITY_LOG=summary"`, then run `python app.py` on the next line.
+
+Choose a format under **기억 → 기억 다운로드**. Deleting a download leaves a copy in `debug_dumps/`.
+
+- **검토용 ZIP** · Start with `00_읽는법.txt` to pick a task. If Baby opened the drawer, check which step received the result and whether it could still use a tool. The archive covers up to 10 tasks from the last 16 MiB of the latest recorded run. Match conversations and decisions (01) to tools and observations (02) by task number (`work`). The number after `#` in the summary is the record’s `sequence` in either file. Current memories and custom code are separate. Workspace files appear by name and size only.
+  - A program can print “saved” even when a write fails. Check each file under **활동 기록 → 파이썬 실행 → 코드의 파일·웹 사용** or in `usage.python_io` in file 02.
+- **Text file** · Inspect all three memory collections, the notepad, saved state and the latest recorded run in one file. Raw model requests and responses require detailed logging.
+- The trace includes requested context limits and timeouts, plus token counts reported in the response. For each model and context-setting combination, `model_runtime` samples the local Ollama server's loaded state after the first response. It does not prove that the model processed every part of the submitted text.
 - Under **시작 전 → 기억 → 한자가 포함된 기억 삭제**, removal deletes each entry containing unsupported ideographs in full. Review the list and back up anything you need first.
 
 </details>
@@ -355,9 +518,10 @@ The app writes a JSONL trace for each run under `activity_logs/`. **Even a summa
 
 Suppose Garam switched from thousands of won to won in December. Ask **“November and December both show 17. How many won does each entry represent?”** To get both right, Baby needs to remember when the old rule applied.
 
-1. Once the old rule appears in **기억 → 장기 보관 기억** (archived memories), close Baby. From its state folder, make two copies with the same starting memories and settings. In each new folder, run the command printed for that copy.
+1. Once the old rule appears in **기억 → 장기 보관 기억** (archived memories), close Baby. From its state folder, make two copies with the same starting memories and settings. In each new folder, run the command printed for that copy. The `Baby.command` and `Baby.cmd` launchers open the original project folder.
 
    ```sh
+   conda activate baby_agi
    python memory_lab.py copy --copy-to ../baby-a
    python memory_lab.py copy --copy-to ../baby-b
    ```
@@ -366,14 +530,14 @@ Suppose Garam switched from thousands of won to won in December. Ask **“Novemb
 3. Open **활동 보기 → 장기기억 재정리** to see which interpretation changed. If the ledger memory stayed the same, the comparison cannot yet tell you what revising it does.
 4. Once the correction drops out of recent conversation, ask both copies the same question. An answer in the notepad makes it harder to tell which clue helped. If both get **17,000 won for November and 17 won for December**, compare whether they looked up the original and how many calls and how much time they needed.
 
-A review can change what Baby normally recalls while preserving the archived record and its retrieval vector. Compare the two under **장기 보관 기억 → 현재의 회상 표현**. When Baby asks a follow-up question in its own words, it sees the current interpretation alongside the earlier record, which may be excerpted. A direct ID lookup returns the archived text with the current interpretation listed separately. If the record was already a summary when archived, that summary is as far back as the lookup goes.
+A review can change what Baby normally recalls while preserving the archived record and its retrieval vector. Compare the two under **장기 보관 기억 → 현재 해석과 근거**. When Baby asks a follow-up question in its own words, it sees the current interpretation alongside the earlier record, which may be excerpted. A direct ID lookup returns the archived text with the current interpretation listed separately. If the record was already a summary when archived, that summary is as far back as the lookup goes.
 
 <details>
 <summary>If retrieval missed the correction, test excerpts and summaries separately</summary>
 
 New episodes and long queries are split to fit the embedding model. Baby weights the resulting vectors by the number of content tokens in each piece, then rescales their average. This gives each episode **one vector and one place in the candidate list**. A brief exception may still get lost among unrelated details.
 
-**Existing vectors stay as they are.** To compare methods, close Baby and work from its state folder.
+**Existing vectors stay as they are.** To compare methods, close Baby and run `conda activate baby_agi` in its state folder.
 
 - Run `python memory_lab.py audit` to count episodic and archived records over the limit.
 - **To compare retrieval**, run `python memory_lab.py reindex --copy-to ../baby-index-test` with `AGI_EMBEDDING_VIEW` set to `split` (the default), `compact` (excerpts) or `raw` (original text). Use a different new folder for each run. Keep each setting when opening that copy. Compare which records the same question retrieves. The model can truncate raw input too.
@@ -395,18 +559,24 @@ Before starting Baby, select **기억 → 실험 상태 백업·복원 → 전�
 1. **Ask with memories intact.** Turn off screen observation so Baby cannot read the answer on your screen. Start Baby, ask the question, and check the answer and **활동 보기 → 추론 1**. Before quitting, select **기억 → 기억 다운로드 → 텍스트 파일 다운로드**. With default logging, the file includes the current memories and the exact requests sent to the model.
 2. **Clear only episodic and archived memories.** Quit, reopen the app, and select the same ZIP. Choose **실험 상태(활동 기록 유지) → 선택 범위 복원** to restore the starting state and keep the local activity logs. Then select **사건·장기 기억 → 선택 범위 초기화**. Check that screen observation is off and repeat the question using the same model.
 
-**Before comparing answers, check how the correction reached the model.** In each run, check **사건 기억·일기·메모** (memories, diary entries and notes) and **함께 보낸 대화와 수첩** (conversation, notepad, and previous decision) under **추론 1**. If Baby searches again or reads a diary, check the next model call, too.
+**Before comparing answers, check how the correction reached the model.** In each run, check **사건 기억·일기·메모** (memories, diary entries and notes), **최근 대화 보기** (recent exchanges) and **시작할 때 보낸 수첩과 단서** (notepad and prior cues) under **추론 1**. If Baby searches again or reads a diary, check the next model call, too.
 
 - If the model never received the original episode in the first run, the two answers tell you little about its effect.
 - If the correction also appears in recent conversation, repeat both runs from the same ZIP. After restoring the snapshot and applying any reset, select just the exchange with the correction under **첫 질문에서 최근 대화 제외** on the start screen. Check the notepad and the previous decision for the same clue.
-  - This skips the exchange in recent conversation for every model call on the first question. The next question uses the usual history. To clear the saved conversation, use **최근 대화 → 선택 범위 초기화**.
+  - This skips the exchange in recent conversation during autonomous activity before the first question and for all calls on that question. The next question uses the usual history. To clear the saved conversation, use **최근 대화 → 선택 범위 초기화**.
 
 **What the snapshot restores and what to keep separately**
 
-- Restoring **모두** also rolls the activity logs back to the snapshot. **기억 전체** covers episodic, archived and emotional memories, the fact notepad, recent conversation, diaries and free-form notes. It keeps the current body state, previous decision and experiment settings. Memories can form again during the run.
+Choose a scope, open the backup ZIP, and select **선택 범위 복원**. For example, restoring **자작 도구·서랍 순서** from a ZIP that contains only the drawer order deletes your current custom tool code. Review any items the app lists before choosing **지우고 복원** or canceling. **선택 범위 초기화** clears the selected data without reading the ZIP.
+
+- **To move the working files as well**, select **저장 상태 + 놀이방 작업 파일**. This also replaces supported source files you put there. Subfolders and unsupported files stay in place. Select **놀이방 작업 파일** to restore only those files.
+- **저장 상태 전체** and **실험 상태(활동 기록 유지)** preserve current working files and cookies. Playroom usage and Baby’s chosen thought interval return with **몸 상태·직전 판단**.
+- **Baby 웹 쿠키** requires a separate opt-in at backup and a separate selection at restore. Restoring an empty cookie list from before the first visit clears the current cookies. Keep archives containing cookies private. Web access is controlled independently of the backup.
+- **자작 도구·서랍 순서** covers custom tools and drawer order, stored together in `custom_tools.json` in the runtime folder. Both **저장 상태 전체** and **실험 상태(활동 기록 유지)** include them. You can restore them separately from **기억 전체**. Resetting this scope removes custom tools and Baby’s arrangement. The **서랍 순서 뒤집기** experiment setting stays in effect. Saving and restoring code never runs it.
+- Restoring **저장 상태 전체** also rolls the activity logs back to the snapshot. **기억 전체** covers episodic, archived and emotional memories, the fact notepad, recent conversation, diaries and free-form notes. It keeps the current body state, previous decision and experiment settings. Memories can form again during the run.
 - Activity logs are observation records. Experiment settings include change history. Runtime state includes mood, the previous prediction, and pending writes. Open **상태 → 정서 변화 보기** to inspect valence and mood in the order they were recorded.
-  - Pick a point where valence and mood diverge. Select **활동 보기** to jump to the corresponding task if it is still in the activity panel.
-- ZIP files can contain private conversations and screen contents. Keep models, application code, and exported text dumps separately. Older memory ZIPs support restoring individual components present in the archive.
+  - The horizontal axis shows the order of the records. The time between them can vary. The vertical axis runs from −1 (unpleasant) to +1 (pleasant). Pick a point where the lines diverge. Select **활동 보기** to jump to the step (**추론 2 직후** for step 2) or its tool result (**도구 처리 후**) if the entry is still in the activity panel.
+- ZIP files can contain private conversations and screen contents. Keep models, application code, and exported text dumps separately. Restore one item at a time from an older memory ZIP. If the selected scope is unavailable, choose one of the items listed in the message and retry with the same ZIP.
 
 * When moving memories to another machine, **use the same embedding model and revision**. Before downloading the model, set `EMBEDDING_MODEL_REVISION` in the new machine's `config.py` to the revision shown in the original startup log.
 

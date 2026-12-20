@@ -17,7 +17,10 @@ from experiment import DEFAULTS
 from config import apply_model_cache_policy
 from model_loading import load_embedding_model
 from embedding_input import encode_search_inputs, episode_parts, search_input, without_prediction
-from tools import excerpt, has_forbidden_han, remove_forbidden_han, repair_forbidden_han_leaks, replace_state_file
+from tools import (
+    clean_record_text, excerpt, has_forbidden_han, normalize_model_punctuation, remove_forbidden_han,
+    repair_forbidden_han_leaks, replace_state_file,
+)
 
 apply_model_cache_policy()
 
@@ -224,23 +227,19 @@ class MemoryManager:
     ARCHIVE_THRESHOLD_BUFFER = 0.03  # 삭제와 장기기억 전환 문턱이 겹치지 않게 두는 최소 간격
 
     # --- 몸 상태 비용 계수 ---
-    TRAUMA_MEMORY_READ_EFFORT = 0.25  # 위협 기억 후보군을 훑는 비용은 일반 대화 조회보다 낮게 처리
+    AWAKE_RECALL_IN_PROMPT = DEFAULTS["AWAKE_RECALL_IN_PROMPT"]
     FLASHBACK_MEMORY_READ_EFFORT = DEFAULTS["FLASHBACK_MEMORY_READ_EFFORT"]  # 꿈/플래시백 샘플링은 얕은 무작위 찌르기에 가깝게 처리
     RECENT_MEMORY_READ_EFFORT = 0.25  # 최근 기억 훑기는 디버그/꿈 보조용이므로 낮은 비용
     RESTRUCTURE_SCAN_READ_EFFORT = 0.25  # 수면 중 정리 스캔은 외부 응답용 검색보다 낮은 비용
 
     # --- 인지 임계치 및 검색 제한 ---
-    TRAUMA_THRESHOLD = 0.6  # 트라우마성 각인 기준 (이 각성도를 넘으면 위협 기억으로 강하게 보존 유도)
     LEARNING_SURPRISE_THRESHOLD = 0.3  # 새로 배운 것(깨달음)으로 인정하여 삭제를 면하게 해주는 놀라움 기준점
     INITIAL_EPISODE_COUNT = DEFAULTS["INITIAL_EPISODE_COUNT"]
     RECALL_CONTEXT_LIMIT = 4  # 추가로 회상한 사건·일기를 합쳐 다음 판단에 보여 줄 최대 건수
     CANDIDATES_PER_TIER = 8  # 먼저 읽을 건수를 줄여도 최근·장기기억의 검색 범위는 보존한다.
-    FLASHBACK_SAMPLE_ATTEMPTS = 10  # 수면/대기 중 유효한 꿈(플래시백)을 찾기 위해 무작위 찌르기를 시도할 횟수
-    RECENT_MEMORY_SCAN_LIMIT = 300  # 플래시백 및 대화 흐름 추적 시 훑어볼 최신 기억의 물리적 한계선
 
     # --- 기억 조회 관련 감정 영향도 ---
     RETRIEVAL_MIN_SIMILARITY = DEFAULTS["RETRIEVAL_MIN_SIMILARITY"]  # 실측 거리 분포에 맞춰 실험에서 조정합니다.
-    RETRIEVAL_SURPRISE_TRAUMA_WEIGHT = 0.2
     RETRIEVAL_MOOD_RESONANCE_WEIGHT = 0.08  # 현재 기분과 같은 방향의 정서 기억은 더 쉽게 떠오름 (기분 좋을땐 좋은 생각)
     RETRIEVAL_AROUSAL_RESONANCE_WEIGHT = 0.04  # 현재 각성도와 비슷한 강도의 기억은 약하게 공명
     # 아래 상수 합은 1로 맞추는 것을 권장 (KIND_RETRIEVAL_BONUS와 적정 스케일로 맞출 것)
@@ -314,7 +313,7 @@ class MemoryManager:
         source: str = "experience",
         source_ids: list[str] | None = None,
     ) -> None:
-        clean_content = remove_forbidden_han(content).strip()
+        clean_content = clean_record_text(content)
         if not clean_content or self._is_empty_memory(clean_content):
             return
         clean_source = self._memory_source(clean_content, {"source": source})
@@ -375,7 +374,7 @@ class MemoryManager:
             *,
             detail: bool = False,
     ) -> MemoryRetrieval:
-        clean_query = remove_forbidden_han(query).strip()
+        clean_query = clean_record_text(query)
         if not clean_query:
             return MemoryRetrieval()
         if detail and re.fullmatch(r"mem_[0-9a-zA-Z_]{1,100}", clean_query):
@@ -430,67 +429,8 @@ class MemoryManager:
                                             "selected": list(memories), "ranking": selected_scores, "errors": errors})
         return MemoryRetrieval(list(memories.values()), errors)
 
-    def retrieve_trauma(self) -> str:
-        query_results = self._chroma_call(
-            lambda: self.hot_storage.get(
-                where={"kind": "threat"},
-                limit=50,
-                include=["documents", "metadatas"],
-            ),
-            fallback={},
-        )
-        documents = query_results.get("documents") if query_results else None
-        metadatas = query_results.get("metadatas") if query_results else None
-        if not documents or not metadatas:
-            return ""
-
-        weighted_documents = []
-        for document, metadata in zip(documents, metadatas):
-            metadata = metadata or {}
-            clean_document = remove_forbidden_han(document).strip()
-            if self._is_empty_memory(clean_document):
-                continue
-            valence = self._read_metadata_number(metadata, "valence", 0.0)
-            arousal = self._read_metadata_number(metadata, "arousal", 0.0)
-            surprise = self._read_metadata_number(metadata, "surprise", 0.0)
-            weight = arousal + max(0.0, -valence) + self.RETRIEVAL_SURPRISE_TRAUMA_WEIGHT * surprise
-            if self._memory_source(clean_document, metadata) == "dream":
-                clean_document = f"{self.DREAM_SOURCE_LABEL} {clean_document}"
-            weighted_documents.append((clean_document, max(weight, 0.01)))
-
-        if weighted_documents:
-            if self.body_state is not None:
-                self.body_state.on_memory_read(len(weighted_documents), effort=self.TRAUMA_MEMORY_READ_EFFORT)
-            return self._weighted_choice(weighted_documents)
-        return ""
-
-    def retrieve_flashback(self) -> str:
-        collections = [self.hot_storage, self.cold_storage]
-        attempts_used = 0
-        for _ in range(self.FLASHBACK_SAMPLE_ATTEMPTS):
-            attempts_used += 1
-            collection = random.choice(collections)
-            document = remove_forbidden_han(self._sample_document(collection)).strip()
-            if document and "[CONSOLIDATED]" not in document and not self._is_empty_memory(document):
-                if self.body_state is not None:
-                    self.body_state.on_memory_read(attempts_used, effort=self.FLASHBACK_MEMORY_READ_EFFORT)
-                return document
-        if self.body_state is not None:
-            self.body_state.on_memory_read(attempts_used, effort=self.FLASHBACK_MEMORY_READ_EFFORT)
-        return ""
-
-    def get_recent_memories(self, limit: int = 5) -> list[str]:
-        memories: list[tuple[str, str]] = []
-        memories.extend(self._recent_collection_items(self.hot_storage, limit, "HOT"))
-        memories.extend(self._recent_collection_items(self.cold_storage, limit, "COLD"))
-        memories.sort(key=lambda item: item[0], reverse=True)
-        recent_memories = [memory for _, memory in memories[:limit]]
-        if self.body_state is not None:
-            self.body_state.on_memory_read(len(recent_memories), effort=self.RECENT_MEMORY_READ_EFFORT)
-        return recent_memories
-
-    def sample_dream_seed(self, thought_cue: str = "") -> tuple[str, list[str]]:
-        """꿈 발생이 결정된 뒤에만 호출합니다. 단서가 없으면 조용히 쉽니다."""
+    def sample_recall_seed(self, thought_cue: str = "") -> tuple[str, list[str]]:
+        """깨어 있을 때와 꿈에서 같은 방식으로 회상의 실마리를 고른다."""
         candidates: dict[str, tuple[str, dict]] = {}
         similarities: dict[str, float] = {}
         query_embedding = None
@@ -505,7 +445,7 @@ class MemoryManager:
                 errors.append(f"{label}: {error}"[:240])
                 return fallback
 
-        clean_cue = remove_forbidden_han(thought_cue).strip()[:600]
+        clean_cue = clean_record_text(thought_cue)[:600]
         collections = [
             (collection, label, read(collection.count, f"{label} count", 0))
             for collection, label in ((self.hot_storage, "HOT"), (self.cold_storage, "COLD"))
@@ -536,7 +476,7 @@ class MemoryManager:
                     (related.get("ids") or [[]])[0], (related.get("documents") or [[]])[0],
                     (related.get("metadatas") or [[]])[0], (related.get("distances") or [[]])[0],
                 ):
-                    candidates[doc_id] = (remove_forbidden_han(document).strip(), metadata or {})
+                    candidates[doc_id] = (clean_record_text(document), metadata or {})
                     similarities[doc_id] = 1.0 / (1.0 + max(0.0, BodyState.coerce_float(distance, 1.0)))
                     related_count += 1
             random_window = window - related_count
@@ -552,7 +492,7 @@ class MemoryManager:
                 for doc_id, document, metadata in zip(
                     result.get("ids") or [], result.get("documents") or [], result.get("metadatas") or []
                 ):
-                    candidates[doc_id] = (remove_forbidden_han(document).strip(), metadata or {})
+                    candidates[doc_id] = (clean_record_text(document), metadata or {})
 
         if self.body_state is not None:
             self.body_state.on_memory_read(len(candidates), effort=self.FLASHBACK_MEMORY_READ_EFFORT)
@@ -601,18 +541,30 @@ class MemoryManager:
 
     def restructure_hierarchical_memory(
         self, cortex: Any, verbose: bool = False, *, should_interrupt: Callable[[], bool] | None = None,
+        digest: dict | None = None,
     ) -> int:
         if should_interrupt and should_interrupt():
             return 0
-        # 보관은 됐지만 원문 삭제가 중단된 묶음은 다른 사건과 다시 섞기 전에 마무리한다.
+        # 중단된 이동도 이번 정리 한 건으로 보고한다. 이미 만든 요약은 다시 생성하지 않는다.
         pending = self._chroma_call(
-            lambda: self.cold_storage.get(where={"move_pending": True}, include=["metadatas"])
+            lambda: self.cold_storage.get(where={"move_pending": True}, limit=1, include=["metadatas", "documents"])
         )
-        for archive_id, metadata in zip(pending["ids"], pending["metadatas"], strict=True):
+        if pending["ids"]:
             if should_interrupt and should_interrupt():
                 return 0
-            self._finish_archive(archive_id, json.loads(metadata["move_ids"]))
-        hot_count = self._chroma_call(self.hot_storage.count, fallback=0)
+            archive_id = pending["ids"][0]
+            ids = json.loads(pending["metadatas"][0]["move_ids"])
+            document = pending["documents"][0]
+            if not isinstance(document, str) or self._is_empty_memory(document):
+                raise ValueError("장기기억 본문을 확인할 수 없어 원문을 유지했습니다.")
+            self._finish_archive(archive_id, ids)
+            if digest is not None:
+                self._record_archive(digest, archive_id, ids, document, pending["metadatas"][0])
+                digest["resumed"] = True
+            if self.trace is not None:
+                self.trace("memory_archived", {"id": archive_id, "source_ids": ids, "resumed": True})
+            return len(ids)
+        hot_count = self._chroma_call(self.hot_storage.count)
         if hot_count <= 0 or (should_interrupt and should_interrupt()):
             return 0
 
@@ -647,7 +599,6 @@ class MemoryManager:
                 offset=scan_offset,
                 include=["documents", "metadatas", "embeddings"],
             ),
-            fallback={},
         )
 
         ids = hot_memories.get("ids") if hot_memories else None
@@ -737,11 +688,15 @@ class MemoryManager:
             if effective_arousal < archive_threshold:
                 archive_candidates.append((doc_id, document, metadata))
 
+        if digest is not None:
+            digest.update(scanned=len(ids), candidates=len(archive_candidates))
         # 조회 중 입력이 들어오면 원본을 그대로 두고 대화로 돌아갑니다.
         if should_interrupt and should_interrupt():
             return 0
         if ids_to_delete:
             self._chroma_call(lambda: self.hot_storage.delete(ids=ids_to_delete))
+            if digest is not None:
+                digest["deleted"] = len(ids_to_delete)
             if self.trace is not None:
                 self.trace("memory_forgotten", {"ids": ids_to_delete})
 
@@ -757,7 +712,9 @@ class MemoryManager:
                     archive_candidates = sorted(archive_candidates, key=lambda item: math.dist(seed, by_id[item[0]]))
                 except (TypeError, ValueError):
                     pass
-            archived_count = self._archive_hot_memories(archive_candidates, cortex, should_interrupt=should_interrupt)
+            archived_count = self._archive_hot_memories(
+                archive_candidates, cortex, should_interrupt=should_interrupt, digest=digest,
+            )
 
         if verbose:
             print(
@@ -994,7 +951,7 @@ class MemoryManager:
                 rows = self._chroma_call(lambda: collection.get(ids=[doc_id], include=["documents", "metadatas"]))
                 if not rows["ids"]:
                     continue
-                document = remove_forbidden_han(rows["documents"][0]).strip()
+                document = clean_record_text(rows["documents"][0])
                 if self._is_empty_memory(document):
                     continue
                 metadata = rows["metadatas"][0] or {}
@@ -1066,7 +1023,7 @@ class MemoryManager:
         memories: list[_MemoryCandidate] = []
         diagnostics = []
         for doc_id, document, metadata, distance in zip(ids[0], documents[0], metadatas[0], distances[0]):
-            clean_document = remove_forbidden_han(document).strip()
+            clean_document = clean_record_text(document)
             if self._is_empty_memory(clean_document):
                 continue
 
@@ -1126,8 +1083,10 @@ class MemoryManager:
             cortex: Any,
             *,
             should_interrupt: Callable[[], bool] | None = None,
+            digest: dict | None = None,
     ) -> int:
         chunk: list[tuple[str, str, dict]] = []
+        originals: list[str] = []
         source = ""
         input_chars = 0
         # 한 기회에는 한 묶음만 처리합니다. 꿈을 직접 경험과 섞거나, 문맥 한도에서
@@ -1145,6 +1104,7 @@ class MemoryManager:
             if chunk and input_chars + fragment_chars > self.CONSOLIDATED_PREVIEW_CHARS:
                 continue
             chunk.append((candidate_id, clean_document, metadata))
+            originals.append(document)
             source = candidate_source
             input_chars += fragment_chars
             if len(chunk) >= self.ARCHIVE_CHUNK_SIZE:
@@ -1155,11 +1115,14 @@ class MemoryManager:
         ids = [candidate[0] for candidate in chunk]
         documents = [candidate[1] for candidate in chunk]
         metadatas = [candidate[2] for candidate in chunk]
+        input_order: list[int] = []
         if len(chunk) == 1:
             # 긴 원본 하나도 자르지 않고 옮깁니다. 압축할 상대가 없으면 모델 호출이 필요 없습니다.
             cold_ids, cold_documents, cold_metadatas = ids, documents, metadatas
         else:
-            document, metadata, doc_id = self._consolidate_memories(documents, metadatas, cortex, source_ids=ids)
+            document, metadata, doc_id = self._consolidate_memories(
+                documents, metadatas, cortex, source_ids=ids, input_order=input_order,
+            )
             if not document:
                 print(f"[System] Memory consolidation made no progress; preserved {len(ids)} hot memories.")
                 return 0
@@ -1187,10 +1150,45 @@ class MemoryManager:
             )
         )
         self._finish_archive(cold_ids[0], ids)
+        # 요약을 받은 뒤에도 중단될 수 있어 실제 이동이 끝난 한 묶음만 화면에 보여 준다.
+        if digest is not None:
+            self._record_archive(digest, cold_ids[0], ids, cold_documents[0], cold_metadatas[0])
+            if input_order:
+                digest["archive_sources"] = [
+                    self._archive_source(ids[i], originals[i], metadatas[i]) for i in input_order
+                ]
         if self.trace is not None:
             self.trace("memory_archived", {"id": cold_ids[0], "source_ids": ids,
                                            **prepared[0].metadata()})
         return len(ids)
+
+    @classmethod
+    def _record_archive(cls, digest: dict, archive_id: str, ids: list[str], document: str, metadata: dict) -> None:
+        digest.update(id=archive_id, source_ids=ids, archive_text=document)
+        if period := cls._record_period(document, metadata):
+            digest["archive_period"] = list(period)
+
+    @staticmethod
+    def _archive_source(doc_id: str, document: str, metadata: dict) -> dict:
+        """정리 당시 원문을 그대로 두고, 화자를 구분할 수 있는 사건만 나눠 보여 준다."""
+        source = {"id": doc_id, "time": metadata.get("time"), "text": document}
+        if not document.lstrip().startswith(("[EPISODE]", "[TRAUMA]")):
+            return source
+        if any(document.count(label) != 1 for label in (" | Context:", " | Expect:", " | Thought:", " | Spoke:")):
+            return source
+        parts = episode_parts(document)
+        if len(parts) != 5:
+            return source
+        context = parts[0][0].removeprefix("Context: ")
+        response = parts[2][0].removeprefix("Baby said: ")
+        thought = parts[3][0].removeprefix("Baby thought: ")
+        if context and context != "Silence" and not context.startswith("Self-directed action;"):
+            source["context"] = context
+        if thought:
+            source["thought"] = thought
+        if response and response != "(none)":
+            source["response"] = response
+        return source
 
     def _finish_archive(self, archive_id: str, ids: list[str]) -> None:
         if not isinstance(ids, list) or not ids or not all(isinstance(key, str) and key for key in ids):
@@ -1242,12 +1240,13 @@ class MemoryManager:
             cortex: Any,
             *,
             source_ids: list[str],
+            input_order: list[int] | None = None,
     ) -> tuple[str, dict, str]:
-        scored_fragments: list[tuple[float, str, str, dict]] = []
+        scored_fragments: list[tuple[float, str, str, int]] = []
         if not documents or len(documents) != len(metadatas) or len(documents) != len(source_ids):
             return "", {}, ""
 
-        for document, metadata in zip(documents, metadatas, strict=True):
+        for index, (document, metadata) in enumerate(zip(documents, metadatas, strict=True)):
             metadata = metadata or {}
             clean_document = repair_forbidden_han_leaks(
                 document.replace("[EPISODE]", "")
@@ -1272,10 +1271,13 @@ class MemoryManager:
 
             model_fragment = self._consolidation_fragment(clean_document, metadata)
 
-            scored_fragments.append((priority_score, model_fragment, clean_document, metadata))
+            scored_fragments.append((priority_score, model_fragment, clean_document, index))
 
         scored_fragments.sort(key=lambda item: item[0], reverse=True)
 
+        # 원본을 옮길 때 쓰는 ID 순서와 모델에 보낼 때의 우선순위는 다를 수 있다.
+        if input_order is not None:
+            input_order.extend(index for _, _, _, index in scored_fragments)
         model_input = " ".join(fragment for _, fragment, _, _ in scored_fragments).strip()
         fallback_text = " ".join(document for _, _, document, _ in scored_fragments).strip()
         if not model_input or len(model_input) > self.CONSOLIDATED_PREVIEW_CHARS:
@@ -1352,55 +1354,6 @@ class MemoryManager:
             })
 
         return consolidated_document, consolidated_metadata, self._archive_id(source_ids)
-
-    def _sample_document(self, collection: Any) -> str:
-        collection_count = self._chroma_call(collection.count, fallback=0)
-        if collection_count == 0:
-            return ""
-
-        offset = random.randint(0, collection_count - 1)
-        result = self._chroma_call(
-            lambda: collection.get(limit=1, offset=offset, include=["documents", "metadatas"]),
-            fallback={},
-        )
-        documents = result.get("documents") or []
-        metadatas = result.get("metadatas") or []
-        if not documents:
-            return ""
-        document = documents[0]
-        if self._memory_source(document, metadatas[0] if metadatas else {}) == "dream":
-            return f"{self.DREAM_SOURCE_LABEL} {document}"
-        return document
-
-    def _recent_collection_items(self, collection: Any, limit: int, label: str) -> list[tuple[str, str]]:
-        collection_count = self._chroma_call(collection.count, fallback=0)
-        if collection_count == 0:
-            return []
-
-        scan_limit = min(collection_count, max(limit * 4, limit), self.RECENT_MEMORY_SCAN_LIMIT)
-        offset = max(collection_count - scan_limit, 0)
-        data = self._chroma_call(
-            lambda: collection.get(limit=scan_limit, offset=offset, include=["documents", "metadatas"]),
-            fallback={},
-        )
-        documents = data.get("documents") or []
-        metadatas = data.get("metadatas") or []
-        items = []
-        for document, metadata in zip(documents, metadatas):
-            metadata = metadata or {}
-            clean_document = remove_forbidden_han(document).strip()
-            if self._is_empty_memory(clean_document):
-                continue
-            timestamp = metadata.get("time", "unknown") if metadata else "unknown"
-            arousal = self._read_metadata_number(metadata, "arousal", 0.0)
-            body_trace = self._format_body_trace(metadata)
-            source = self._memory_source(clean_document, metadata)
-            source_label = "dream hypothesis, not observed" if source == "dream" else source
-            items.append((
-                timestamp,
-                f"{timestamp} [{label}] Source={source_label}, ARO={arousal:.2f} {body_trace} {excerpt(clean_document, 400)}",
-            ))
-        return items
 
     @staticmethod
     def _memory_source(document: str, metadata: dict | None) -> str:
@@ -1491,7 +1444,8 @@ class MemoryManager:
     @staticmethod
     def _is_empty_memory(content: str) -> bool:
         # ‘N/A는 결측’ 같은 교정이나 실제 도구 결과까지 빈 기록으로 지우지 않는다.
-        text = re.sub(r"^\[(?:EPISODE|TRAUMA)\]\s*", "", content.strip(), flags=re.IGNORECASE)
+        text = normalize_model_punctuation(content.strip())
+        text = re.sub(r"^\[(?:EPISODE|TRAUMA)\]\s*", "", text, flags=re.IGNORECASE)
         return not text or all(
             re.fullmatch(r"context:\s*n/a|spoke:\s*n/a|ctx:\s*none", part.strip(), re.IGNORECASE)
             for part in text.split("|")

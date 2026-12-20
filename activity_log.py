@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+SESSION_NAME = re.compile(r"\d{8}_\d{6}_\d{6}")
+SEGMENT_NAME = re.compile(r"(?:[0-9]{3}|[1-9][0-9]{3,})\.jsonl")
 
 
 def source_revision(source_root: Path | str | None = None) -> str | None:
@@ -109,15 +113,29 @@ class ActivityLog:
             if not isinstance(value, dict) or not isinstance(value.get("body_state"), dict):
                 return
             body = value["body_state"]
-            state = (body.get("asleep"), body.get("sleep_source"), value.get("eyes_enabled"), value.get("model_info"))
+            # 누적 초가 바뀔 때마다 쓰지 않고, 탭·예약·사고 간격과 한도 도달 여부가 바뀔 때 남긴다.
+            room = value.get("playroom", {})
+            limit = value.get("settings", {}).get("BROWSER_SECONDS", 0)
+            exhausted = bool(limit and room.get("browser_seconds", 0) >= limit)
+            state = (body.get("asleep"), body.get("sleep_source"), value.get("eyes_enabled"),
+                     value.get("capture_failed"), value.get("vision_unavailable"), value.get("model_choices"),
+                     value.get("model_info"), exhausted, room.get("tab_open"), room.get("watch"),
+                     room.get("repeat_seconds"), room.get("thought_seconds"))
             if state == self.last_state:
                 return
             self.last_state = state
+            wake = value.get("wake")
             value = {key: value.get(key) for key in (
-                "body_state", "eyes_enabled", "model_info", "arousal", "valence", "mood", "settings",
+                "body_state", "eyes_enabled", "capture_failed", "vision_unavailable", "model_choices",
+                "model_info", "arousal", "valence", "mood", "settings", "playroom",
             )}
-        if kind in {"input", "user"} or (kind == "activity" and value in ("thought", "digest", "cold_review")):
+            if wake:
+                value["wake"] = wake
+        if kind in {"input", "user", "control"} or (kind == "activity" and value in ("thought", "digest", "cold_review", "observation")):
             self.work += 1
+        if kind == "recall" and isinstance(value, dict):
+            # 조회 화면용 사본은 저장하지 않는다. 실제 모델 입력은 다음 inference에서 확인한다.
+            value = {k: v for k, v in value.items() if k != "matches"}
         if self.mode == "summary" and isinstance(value, dict):
             if kind == "model_request":
                 value = {k: v for k, v in value.items() if k != "messages"}
@@ -130,17 +148,38 @@ class ActivityLog:
                 value = dict(value)
                 memories = value.pop("memories", [])
                 value.pop("initial_context", None)
+                value.pop("facts", None)
+                value.pop("earlier_activity", None)
+                value.pop("earlier_experience", None)
+                value.pop("recent", None)
+                # 앞선 추론에 이미 남긴 속생각은 다시 쓰지 않고, 이번 입력에 포함한 번호만 잇는다.
+                if steps := value.pop("recent_steps", None):
+                    value["recent_step_indices"] = [
+                        i for step in steps for i in range(step["index"], step.get("end_index", step["index"]) + 1)
+                    ]
                 sources = [
                     item for item in memories
                     if isinstance(item, dict) and item.get("memory_id")
                 ] if isinstance(memories, list) else []
                 value["memory_ids"] = [item["memory_id"] for item in sources]
                 value["memory_storage"] = [item.get("storage") for item in sources]
+            elif kind == "digest_result":
+                # 원본이 이미 삭제된 뒤에도 요약 로그에는 정리 결과와 ID만 남긴다.
+                value = {k: v for k, v in value.items() if k in {
+                    "id", "source_ids", "resumed", "scanned", "candidates", "deleted", "changed", "failed", "body",
+                }}
             elif kind == "cold_review_done":
                 value = {k: v for k, v in value.items() if k not in {
+                    "archive_excerpt",
                     "original_text", "original_excerpt", "evidence_excerpt", "evidence_summary",
                     "review_evidence_excerpt", "review_input",
                 }}
+        elif kind == "digest_result" and isinstance(value, dict) and isinstance(value.get("archive_sources"), list):
+            # 사건 전문에 있는 상대의 말·생각·답은 화면에서 읽기 편하게 나눈 사본이다.
+            value = dict(value, archive_sources=[
+                {k: v for k, v in source.items() if k in {"id", "time", "text"}}
+                for source in value["archive_sources"] if isinstance(source, dict)
+            ])
         # 검색 원문은 상세 기록의 emotion_candidates에 있어 평가 화면에서 다시 복사하지 않는다.
         # 앱에도 같은 평가를 보내므로 화면에 쓸 원본은 건드리지 않는다.
         if kind in {"inference", "tool_assessment", "thought_assessment"} and isinstance(value, dict):

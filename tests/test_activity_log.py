@@ -40,13 +40,12 @@ class ActivityLogTest(unittest.TestCase):
                 log.event("user", "still running")
 
 
-    def test_malformed_record_and_command_grouping(self):
+    def test_malformed_record_and_control_grouping(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "detail"}):
             with patch.object(ActivityLog, "SEGMENT_BYTES", 350):
                 log = ActivityLog({"model": "fixture"}, directory)
-                log.event("input", "/상태")
-                log.event("notice", "상태 안내")
-                log.event("command", {"handled": True})
+                log.event("control", "sleep")
+                log.event("notice", "잠들었어요.")
                 log.event("input", "다음 작업")
                 log.event("model_response", {"bad": float("nan")})
                 log.event("finish", {"calls": 1})
@@ -54,7 +53,7 @@ class ActivityLogTest(unittest.TestCase):
             rows = [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
             events = [row for row in rows if row["kind"] not in ("session_start", "segment_start")]
             self.assertEqual([row["sequence"] for row in rows], list(range(1, len(rows) + 1)))
-            self.assertEqual([row["work"] for row in events], [1, 1, 1, 2, 2, 2])
+            self.assertEqual([row["work"] for row in events], [1, 1, 2, 2, 2])
             self.assertEqual(events[-2]["kind"], "record_error")
             self.assertEqual(events[-1]["kind"], "finish")
             self.assertFalse(log.failed)
@@ -73,11 +72,20 @@ class ActivityLogTest(unittest.TestCase):
             log.event("inference", {
                 "assessment": assessment,
                 "memories": [{"memory_id": "mem_a", "storage": "cold", "text": "private"}],
+                "recent_steps": [{"index": 1, "end_index": 3, "thought": "private"}],
+                "earlier_activity": [{"thought": "private"}],
+                "facts": "private",
+                "earlier_experience": {"writes_before_interruption": ["private"]}, "recent": "private",
                 "initial_context": {"facts": "private"}, "thought": "note", "prompt_tokens": 12,
             })
             self.assertIn("sources", assessment)  # 같은 평가를 앱에도 보낸다.
             self.assertEqual(assessment["embedding_view"], "private")
             log.event("finish", {"calls": 1})
+            log.event("activity", "digest")
+            log.event("digest_result", {
+                "id": "mem_a", "source_ids": ["a", "b"], "archive_excerpt": "private", "archive_text": "private",
+                "archive_sources": [{"id": "a", "text": "private", "thought": "private"}],
+            })
             rows = [
                 json.loads(line)
                 for path in sorted(log.directory.glob("*.jsonl"))
@@ -92,8 +100,23 @@ class ActivityLogTest(unittest.TestCase):
             self.assertEqual(inference["work"], 2)
             self.assertEqual(inference["value"]["memory_ids"], ["mem_a"])
             self.assertEqual(inference["value"]["memory_storage"], ["cold"])
+            self.assertEqual(inference["value"]["recent_step_indices"], [1, 2, 3])
             self.assertEqual(inference["value"]["prompt_tokens"], 12)
             self.assertEqual(inference["value"]["thought"], "note")
+            digest = next(row for row in rows if row["kind"] == "digest_result")
+            self.assertEqual(digest["value"], {"id": "mem_a", "source_ids": ["a", "b"]})
+
+    def test_detail_keeps_archived_text_and_source_order_without_copying_display_fields(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {"AGI_ACTIVITY_LOG": "detail"}):
+            log = ActivityLog({}, directory)
+            sources = [{"id": "b", "time": "20261202_120000", "text": "Context: 눈 | Thought: 설렘 | Spoke: 반가워"},
+                       {"id": "a", "time": "20261201_120000", "text": "어제"}]
+            digest = {"id": "mem_a", "source_ids": ["a", "b"], "archive_text": "기억" * 200,
+                      "archive_sources": [dict(sources[0], context="눈", thought="설렘", response="반가워"), sources[1]]}
+            log.event("digest_result", digest)
+            row = json.loads(next(log.directory.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(row["value"], dict(digest, archive_sources=sources))
+            self.assertEqual(digest["archive_sources"][0]["thought"], "설렘")
 
 
 if __name__ == "__main__":

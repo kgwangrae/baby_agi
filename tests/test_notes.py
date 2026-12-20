@@ -1,7 +1,7 @@
 """메모의 소유 범위, 검색 위치, 중단 뒤 실행 결과의 전달을 확인한다."""
 
 from contextlib import chdir, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import sys
@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from notes import NOTES_PATH, load_notes
+from web import archive
 
 
 class NoteTests(unittest.TestCase):
@@ -98,29 +99,103 @@ class NoteTests(unittest.TestCase):
         self.assertTrue(NOTES_PATH.is_symlink())
         self.assertEqual(json.loads(self.pad.file_path.read_bytes()), {})
 
-    def test_retry_after_interruption_and_reading_a_note_before_discard(self):
+    def record_tasks(self):
         main = self.main
         engine = main.ReasoningEngine()
         emotion = Mock(arousal=0.0, mood=0.0, valence=0.0)
-        emotion.evaluate.return_value = emotion.peek_evaluate.return_value = ("", 0.0, 0.0)
+        emotion.evaluate.return_value = ("", 0.0, 0.0)
         memories = Mock()
         memories.retrieve_memory.return_value = main.MemoryRetrieval()
 
-        def action(name, **args):
-            return engine._parse_response(json.dumps(dict(tool=dict(name=name, args=args))))
+        def action(tool, **args):
+            return engine._parse_response(json.dumps(dict(thought="기록을 정리하자", tool=dict(name=tool, args=args))))
 
-        def run(*outputs):
+        def run(*outputs, origin="user"):
             events = []
             with patch.object(engine, "process", side_effect=outputs) as send, redirect_stdout(StringIO()):
                 main._run_reasoning_cycle(
                     SimpleNamespace(enabled=False), emotion, memories, self.pad, engine, main.RuntimeState.load(),
-                    "", "메모", False, "", "", report=lambda event, data: events.append((event, data)),
+                    main.Stimulus(origin, "메모"), report=lambda event, data: events.append((event, data)),
                 )
             return [d["status"] for e, d in events if e == "tool"], [c.kwargs["past_memories"] for c in send.call_args_list]
 
-        cut = engine._parse_response('{"response":"미완성"}')
+        cut = engine._parse_response('{"thought":"결과를 전하자","response":"미완성"}')
         cut.status = "truncated"
-        done = engine._parse_response('{"response":"확인"}')
+        done = engine._parse_response('{"thought":"결과를 전하자","response":"확인"}')
+        return action, run, cut, done, emotion
+
+    def test_diary_append_retires_the_old_index_only_on_success(self):
+        action, run, _, done, _ = self.record_tasks()
+        self.tool("write_note", text="내일의 준비물")
+        key, = load_notes()
+        statuses, inputs = run(
+            action("read_note", id=key), action("list_diary_files"),
+            action("write_diary_file", title="", content="빈 제목"),
+            action("write_diary_file", title="오늘", content="첫 기록"), done,
+        )
+        self.assertEqual(statuses, ["success", "success", "blocked", "success"])
+        self.assertIn("No diary files found", "".join(inputs[3]))
+        self.assertNotIn("No diary files found", "".join(inputs[4]))
+        self.assertIn("내일의 준비물", "".join(inputs[4]))
+        Path("diary/2025-01-01_daily_diary.md").write_text("이전 기록", encoding="utf-8")
+        _, inputs = run(action("list_diary_files"), action("write_diary_file", title="덧붙임", content="둘째 기록"), done)
+        self.assertIn("2025-01-01", "".join(inputs[-1]))
+        self.assertNotIn("next_before", "".join(inputs[-1]))
+
+    def test_write_again_after_restoring_only_the_playroom(self):
+        action, run, cut, done, _ = self.record_tasks()
+        before = BytesIO()
+        archive.backup(before)
+        letter = Path("playroom/편지.txt")
+        write = action("write_file", name=letter.name, text="안녕")
+        self.assertEqual(run(write, cut)[0], ["success"])
+        archive.change("playroom", before)
+        self.assertFalse(letter.exists())
+        self.assertEqual(run(write, write, done)[0], ["success", "blocked"])
+        self.assertEqual(letter.read_text(encoding="utf-8"), "안녕")
+        self.assertEqual(self.main.RuntimeState.load().playroom.written, 12)
+
+    def test_return_to_an_earlier_value_after_an_edit(self):
+        action, run, cut, done, emotion = self.record_tasks()
+        won = action("write_fact", key="Unit", value="원")
+        self.assertEqual(run(won, cut)[0], ["success"])
+        changed = action("write_fact", key="unit", value="천 원")
+        self.assertEqual(run(changed, done, origin="recall")[0], ["success"])
+        alias = action("write_fact", key="UNIT", value=" 원 ")
+        statuses, _ = run(alias, won, action("calculate_math", expression="2+2"), done)
+        self.assertEqual(statuses, ["success", "blocked", "success"])
+        self.assertEqual(self.main.FactNotepad().facts, {"Unit": "원"})
+
+        self.tool("write_note", text="초기")
+        key, = load_notes()
+        edit = action("write_note", id=key, text="원")
+        statuses, _ = run(edit, action("write_note", id=key, group="표"), edit,
+                          action("write_note", id=key, text="천 원"), edit, done)
+        self.assertEqual(statuses, ["success", "success", "blocked", "success", "success"])
+        note = load_notes()[key]
+        self.assertEqual((note["text"], note["group"]), ("원", "표"))
+        for call in emotion.evaluate.call_args_list:
+            self.assertNotIn("Same write skipped", call.kwargs.get("observation", ""))
+
+    def test_no_overwrite_when_an_earlier_edit_cannot_be_verified(self):
+        action, run, cut, done, _ = self.record_tasks()
+        self.tool("write_note", text="처음")
+        key, = load_notes()
+        edit = action("write_note", id=key, text="수정")
+        with patch.object(self.main, "_execute_requested_tool", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            run(edit)
+        self.assertEqual(run(edit, done)[0], ["blocked"])
+        self.assertEqual(load_notes()[key]["text"], "처음")
+
+        self.assertEqual(run(edit, cut)[0], ["success"])
+        self.tool("write_note", id=key, text="다른 내용")
+        with patch("notes.load_notes", side_effect=OSError("read failed")):
+            self.assertEqual(run(edit, done)[0], ["error"])
+        self.assertEqual(load_notes()[key]["text"], "다른 내용")
+
+    def test_retry_after_interruption_and_reading_a_note_before_discard(self):
+        action, run, cut, done, emotion = self.record_tasks()
         self.assertEqual(run(action("write_note", text="임시계산"), cut)[0], ["success"])
         self.assertEqual(run(action("write_note", text="임시계산", title=""), done)[0], ["blocked"])
         key, = load_notes()
