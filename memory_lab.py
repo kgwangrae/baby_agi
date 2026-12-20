@@ -9,7 +9,7 @@ import shutil
 import stat
 from pathlib import Path
 
-from embedding_input import embedding_mode, encode_search_inputs, search_input
+from embedding_input import embedding_mode, encode_search_inputs, search_input, token_count
 from interaction import single_runtime
 from model_loading import load_embedding_model
 from web.archive import EXPERIMENT, FILES, check_local, copy_directory, inspect_databases, recover
@@ -79,7 +79,7 @@ def reindex(encoder, *, apply: bool = False) -> None:
             documents = rows["documents"]
             ids = rows["ids"]
             prepared = [search_input(encoder, doc) for doc in documents]
-            overflow += sum(len(tokenizer.encode(doc, add_special_tokens=True)) > limit for doc in documents)
+            overflow += sum(token_count(tokenizer, doc) > limit for doc in documents)
             changed += sum(doc != item.view for doc, item in zip(documents, prepared, strict=True))
             split += sum(len(item.parts) > 1 for item in prepared)
             chunks += sum(len(item.parts) for item in prepared)

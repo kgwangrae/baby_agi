@@ -170,8 +170,19 @@ class LoadingIntegrationTests(unittest.TestCase):
         encoder = Mock(max_seq_length=6)
         tokenizer = encoder.tokenizer
         tokenizer.num_special_tokens_to_add.return_value = 2
-        tokenizer.encode.side_effect = lambda s, add_special_tokens: list(s) + [0, 0] * add_special_tokens
-        tokenizer.side_effect = lambda s, **kw: {"offset_mapping": [(i, i + 1) for i in range(len(s))]}
+
+        def measure(s, *, add_special_tokens, verbose=True):
+            ids = list(s) + [0, 0] * add_special_tokens
+            if len(ids) > encoder.max_seq_length:
+                self.assertFalse(verbose)
+            return ids
+
+        def offsets(s, *, add_special_tokens, return_offsets_mapping, verbose=True):
+            self.assertFalse(verbose)
+            return {"offset_mapping": [(i, i + 1) for i in range(len(s))]}
+
+        tokenizer.encode.side_effect = measure
+        tokenizer.side_effect = offsets
 
         def encode(texts):
             output = Mock()
