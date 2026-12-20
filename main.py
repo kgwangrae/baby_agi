@@ -4,12 +4,15 @@ import hashlib
 import json
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
 import experiment
+from technical_log import log
 import config
 import model_loading
 import model_profiles
@@ -22,9 +25,9 @@ from interaction import (
     load_recent_context as _load_recent_context,
 )
 from memory import FactNotepad, MemoryManager, MemoryRetrieval, RetrievedMemory
-from notes import NOTE_WRITES, change_note, note_changes, read_note, retained_search, search_notes
+from notes import NOTE_WRITES, change_note, note_changes, note_edit_matches, read_note, retained_search, search_notes
 from perception import VisualObserver
-from reasoning import ReasoningEngine
+from reasoning import ReasoningEngine, Stimulus
 from rest import RestScheduler
 from tools import (
     SELF_RECORD_READS,
@@ -96,6 +99,9 @@ class RuntimeState:
     model_info: str = ""  # 실행할 장비에서 다시 결정한다.
     # 화면 관찰을 켤 때·끌 때 직접 고른 로컬 모델. 빈 값은 장비 기준 선택이다.
     model_choices: dict[str, str] = field(default_factory=lambda: model_profiles.slot_choices(None))
+    # 대화·자율 활동의 중간 과정은 같은 실행에서만 짧게 잇는다. 복구 파일이나 사건 DB에는 쓰지 않는다.
+    recent_activity: deque[tuple[float, dict]] = field(default_factory=deque)
+    unread_recall: list[RetrievedMemory] = field(default_factory=list)
     last_inner_event: dict[str, Any] = field(default_factory=dict)
     inner_event_expires_at: float = 0.0
     recall_cue: str = ""  # 현재 생각의 검색 단서. 지속되는 대화 기록과 분리한다.
@@ -161,9 +167,9 @@ class RuntimeState:
             mood=mood,
             body_state=body_state,
             burden=burden,
-            last_experience=last_experience,
+            last_experience=_saved_experience(last_experience),
             pending_writes=pending_writes,
-            settings=data.get("settings", {}),
+            settings=experiment.saved_settings(data.get("settings", {})),
             setting_log=setting_log[-50:],
         )
 
@@ -189,6 +195,8 @@ def main_loop(
     def refresh_model(choices: dict[str, str] | None = None) -> None:
         if choices is not None:
             runtime_state.model_choices = model_profiles.slot_choices(choices)
+        ocr_only = runtime_state.model_choices.get("vision") == "ocr"
+        eye.set_ocr_only(ocr_only)
         runtime_state.model_info = cortex.select_model(eye.enabled, choices=runtime_state.model_choices)
         runtime_state.model_label = cortex.model_label
         runtime_state.automatic_model = cortex.automatic_model
@@ -212,7 +220,7 @@ def main_loop(
 
     journal = ActivityLog({
         **source_identity(), "model": cortex.model_name, "model_choices": runtime_state.model_choices,
-        "embedding_model": config.EMBEDDING_MODEL_NAME,
+        "embedding_model": model_loading.EMBEDDING_MODEL_NAME,
         "embedding_revision": model_loading.LOADED_EMBEDDING_REVISION,
         "requested_embedding_revision": config.EMBEDDING_MODEL_REVISION,
         "embedding_view": embedding_mode(),
@@ -234,7 +242,7 @@ def main_loop(
             log_failure_reported = True
             ui.report("notice", "활동 기록을 저장하지 못했습니다. 저장 폴더를 확인해 주세요. 대화는 계속합니다.")
         # 상세 원문은 파일에만 남기고 화면의 활동 큐는 기존 형식을 유지합니다.
-        if kind not in {"cycle_start", "cycle_end", "digest_result", "command"}:
+        if kind not in {"cycle_start", "cycle_end", "command"}:
             ui.report(kind, value)
 
     def publish_model(choices: dict[str, str] | None) -> None:
@@ -250,7 +258,7 @@ def main_loop(
     except Exception as error:
         message = f"장기 보관 완료 상태를 갱신하지 못했습니다. {error}"
         report("error", message)
-        print(f"[System / ERROR] {message}")
+        log.exception(message)
 
     if journal.mode != "off" and not journal.failed:
         message = f"활동 기록 저장 위치: {journal.directory}"
@@ -260,13 +268,12 @@ def main_loop(
     report("history", recent)
     if recent_selection:
         numbers = ", ".join(map(str, recent_selection.omitted))
-        ui.report("notice", f"첫 질문에서만 최근 대화 {numbers}번을 제외해요.")
+        ui.report("notice", f"지금부터 첫 질문을 마칠 때까지 최근 대화 {numbers}번을 제외해요.")
     try:
         publish_model(initial_choices)
         # 재시작 전 공백은 회복으로 소급하지 않는다. 작업이 끝난 시각부터 다음 루프까지가
         # 실제 휴식이다. 모델·기억·화면·도구 처리에 걸린 시간은 여기에 들어가지 않는다.
         rest_started = time.monotonic()
-        runtime_state.body_state.update_social_need(rest_started)
         next_save = rest_started
         while True:
             now = time.monotonic()
@@ -293,6 +300,7 @@ def main_loop(
                 _retain_dream_on_waking(runtime_state, hippocampus)
             was_asleep = runtime_state.body_state.asleep
 
+            decide = False
             if user_message:
                 runtime_state.last_activity = "user"
                 journal.event("input", user_message)
@@ -308,16 +316,7 @@ def main_loop(
                     recent_selection = None
                 else:
                     ui.report("user", user_message)
-                    visual_summary = _observe_if_awake(eye, runtime_state.body_state)
-                    _run_reasoning_cycle(
-                        eye=eye, emotion_net=emotion_net, hippocampus=hippocampus,
-                        notepad=notepad, cortex=cortex, runtime_state=runtime_state,
-                        visual_summary=visual_summary, user_message=user_message,
-                        is_silence_event=False, trauma_memory="", flashback_memory="",
-                        should_interrupt=ui.has_pending_input, cancellation_requested=ui.cancellation_requested,
-                        report=report, recent_selection=recent_selection,
-                    )
-                    recent_selection = None
+                    decide = True
             elif not ui.should_interrupt_idle():
                 activity = scheduler.choose_activity(
                     runtime_state.body_state, hippocampus.pending_memory_count(), rest_seconds, now,
@@ -339,38 +338,49 @@ def main_loop(
                     except Exception as error:
                         review = {"status": "failed"}
                         report("error", f"장기기억 재정리 실패: {error}")
-                        print(f"[System / ERROR] Archived recollection review failed: {error}")
+                        log.exception("장기기억 재정리 실패")
                     if review["status"] != "interrupted":
                         scheduler.record_cold_review(int(review["status"] == "changed"), time.monotonic())
                     report("cold_review_done", {**review, "body": runtime_state.body_state.to_dict()})
                 elif activity == "digest" and not ui.should_interrupt_idle():
                     changed_count = 0
+                    digest = {}
                     try:
                         changed_count = hippocampus.restructure_hierarchical_memory(
-                            cortex, should_interrupt=ui.should_interrupt_idle,
+                            cortex, should_interrupt=ui.should_interrupt_idle, digest=digest,
                         )
                         if changed_count:
                             print(f"[System] Memory restructured: {changed_count} item(s) changed.")
                     except Exception as error:
-                        report("error", f"기억 정리를 건너뛰었습니다. {error}")
-                        print(f"[System / ERROR] Memory restructure skipped: {error}")
+                        digest["failed"] = True
+                        changed_count = digest.get("deleted", 0)
+                        report("error", f"기억 정리 중 오류가 발생했습니다. {error}")
+                        log.exception("기억 정리 실패")
                     if changed_count or not ui.should_interrupt_idle():
                         scheduler.record_digest(changed_count, time.monotonic())
-                    report("digest_result", {"changed": changed_count, "body": runtime_state.body_state.to_dict()})
-                elif activity == "thought" and not ui.should_interrupt_idle():
-                    try:
-                        _run_idle_thought(
-                            eye, emotion_net, hippocampus, notepad, cortex, runtime_state, ui,
-                            report,
+                    report("digest_result", {**digest, "changed": changed_count, "body": runtime_state.body_state.to_dict()})
+                decide = activity == "thought"
+
+            if decide:
+                try:
+                    stimulus = _collect_input(eye, hippocampus, runtime_state, ui, user_message)
+                    if stimulus:
+                        _run_reasoning_cycle(
+                            eye, emotion_net, hippocampus, notepad, cortex, runtime_state, stimulus,
+                            interruption=lambda: ui.interruption(autonomous=not user_message),
+                            report=report, recent_selection=recent_selection, chat_presence=ui.chat_presence,
                         )
-                    except Exception as error:
-                        # 선택적 회상 실패가 새 입력 처리와 상태 저장까지 끊지 않게 한다.
-                        report("error", f"자율 활동을 건너뛰었습니다. {error}")
-                        print(f"[System / ERROR] Idle thought skipped: {error}")
+                        if user_message:
+                            recent_selection = None
+                except Exception as error:
+                    if user_message:
+                        raise
+                    # 선택적 회상 실패가 다음 입력과 상태 저장까지 끊지 않게 한다.
+                    report("error", f"자율 활동을 건너뛰었습니다. {error}")
+                    log.exception("자율 사고 실패")
 
             if was_asleep and not runtime_state.body_state.asleep:
                 _retain_dream_on_waking(runtime_state, hippocampus)
-            runtime_state.body_state.update_social_need(time.monotonic())
             # 배속으로 조용히 자는 동안에도 화면은 갱신하되, 파일은 평소 간격으로 저장한다.
             if idle_sleep and now < next_save:
                 report("state", _runtime_payload(eye, emotion_net, runtime_state))
@@ -388,7 +398,6 @@ def main_loop(
                 _advance_rest(runtime_state, emotion_net, scheduler, now - rest_started, now)
                 raise
     except KeyboardInterrupt:
-        runtime_state.body_state.update_social_need(time.monotonic())
         _write_runtime_state(eye, emotion_net, runtime_state)
         print("\n[System] Baby stopped.")
     finally:
@@ -416,8 +425,6 @@ def _change_settings(
         if not changes:
             report("settings_done", "")
             return
-        # 앞선 작업에 쓴 시간까지 이전 설정으로 반영합니다.
-        state.body_state.update_social_need(time.monotonic())
         state.settings = {k: v for k, v in values.items() if v != specs[k]["default"]}
         entry = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), changes=changes)
         state.setting_log = (history + [entry])[-50:]
@@ -437,12 +444,16 @@ def _change_settings(
 def _advance_rest(
     state: RuntimeState, emotion: EmotionEngine, scheduler: RestScheduler, elapsed: float, now: float,
 ) -> float:
-    state.body_state.update_social_need(now)
     elapsed = max(0.0, elapsed)
     speed = scheduler.SLEEP_SPEED if state.body_state.asleep else 1.0
     extra = elapsed * (speed - 1.0)
     # 짧게 유지하는 생각과 정리 재시도도 함께 앞당긴다. 기록 날짜와 호출 제한은 실시간이다.
     state.inner_event_expires_at -= extra
+    if extra and state.recent_activity:
+        state.recent_activity = deque(
+            ((ended - extra, entry) for ended, entry in state.recent_activity),
+            maxlen=state.recent_activity.maxlen,
+        )
     if state.recall_cue_expires_at is not None:
         state.recall_cue_expires_at -= extra
     scheduler.digest_retry_at -= extra
@@ -480,62 +491,33 @@ def _peek_thought_cue(state: RuntimeState) -> str:
     return state.recall_cue
 
 
-def _take_thought_cue(state: RuntimeState) -> str:
-    cue = _peek_thought_cue(state)
-    # 실제 자율 판단을 시도할 때 소비하며, 계속 재개할 목표로 보존하지 않는다.
-    _remember_thought_cue(state, "")
-    return cue
-
-
 def _observe_if_awake(eye: VisualObserver, body: BodyState) -> str:
     if body.asleep or not eye.enabled:
         return ""
     return eye.generate_summary(eye.capture_display())
 
 
-def _run_idle_thought(
-    eye: VisualObserver,
-    emotion_net: EmotionEngine,
-    hippocampus: MemoryManager,
-    notepad: FactNotepad,
-    cortex: ReasoningEngine,
-    state: RuntimeState,
-    ui: InputQueue,
-    report: Callable[[str, object], None] | None = None,
-) -> None:
-    if not state.body_state.can_think or state.last_experience.get("model_read") is False:
-        return  # 아직 읽지 못한 도구 결과를 덮지 않고, 사용자 입력과 휴식을 기다립니다.
+def _collect_input(
+    eye: VisualObserver, hippocampus: MemoryManager, state: RuntimeState, ui: InputQueue, user_message: str,
+) -> Stimulus | None:
+    """입력이 없을 때만 바뀐 화면이나 떠오른 기억에서 시작할 계기를 찾는다."""
+    if not user_message and (not state.body_state.can_think or ui.should_interrupt_idle()):
+        return None
+    screen = _observe_if_awake(eye, state.body_state)
+    if user_message:
+        return Stimulus("user", user_message, screen, input_time=ui.input_time or time.strftime("%Y-%m-%d %H:%M:%S"))
     if ui.should_interrupt_idle():
-        return
-    # 발생 여부를 먼저 뽑았으므로 여기서부터만 실제 관찰·기억 읽기 비용이 생긴다.
-    visual_summary = _observe_if_awake(eye, state.body_state)
-    if ui.should_interrupt_idle():
-        return
-    if visual_summary in VisualObserver.UNAVAILABLE_SUMMARIES:
-        visual_summary = ""
-    if visual_summary and visual_summary != state.last_visual_summary:
-        _run_reasoning_cycle(
-            eye=eye, emotion_net=emotion_net, hippocampus=hippocampus,
-            notepad=notepad, cortex=cortex, runtime_state=state,
-            visual_summary=visual_summary, user_message="",
-            is_silence_event=True, trauma_memory="", flashback_memory="",
-            should_interrupt=ui.should_interrupt_idle, report=report,
-        )
-        return
-    thought_cue = _peek_thought_cue(state)
-    seed, source_ids = hippocampus.sample_dream_seed(thought_cue=thought_cue)
-    if not (seed or thought_cue) or ui.should_interrupt_idle():
-        return  # 빈 기억을 채우려고 고정된 꿈 문장을 만들지 않는다.
-    dreaming = state.body_state.asleep
-    recall = f"[{'Dream' if dreaming else 'Recall'}] {seed}" if seed else ""
-    _run_reasoning_cycle(
-        eye=eye, emotion_net=emotion_net, hippocampus=hippocampus,
-        notepad=notepad, cortex=cortex, runtime_state=state,
-        visual_summary="", user_message="", is_silence_event=False,
-        trauma_memory="", flashback_memory=recall, is_dream=dreaming, source_ids=source_ids,
-        initial_thought=thought_cue,
-        should_interrupt=ui.should_interrupt_idle, report=report,
-    )
+        return None
+    if screen and screen not in VisualObserver.UNAVAILABLE_SUMMARIES and screen != state.last_visual_summary:
+        return Stimulus("observation", screen=screen)
+    cue = _peek_thought_cue(state)
+    seed, sources = hippocampus.sample_recall_seed(thought_cue=cue)
+    if not (seed or cue) or ui.should_interrupt_idle():
+        return None
+    if seed:
+        origin = "dream" if state.body_state.asleep else "recall"
+        return Stimulus(origin, f"[{origin.capitalize()}] {seed}", source_ids=sources)
+    return Stimulus("dream" if state.body_state.asleep else "thought")
 
 
 def _reasoning_limits(cortex: ReasoningEngine) -> dict[str, int | float]:
@@ -553,61 +535,46 @@ def _run_reasoning_cycle(
     notepad: FactNotepad,
     cortex: ReasoningEngine,
     runtime_state: RuntimeState,
-    visual_summary: str,
-    user_message: str,
-    is_silence_event: bool,
-    trauma_memory: str,
-    flashback_memory: str,
+    stimulus: Stimulus,
     *,
-    is_dream: bool = False,
-    source_ids: list[str] | None = None,
-    initial_thought: str = "",
-    should_interrupt: Callable[[], bool] | None = None,
+    interruption: Callable[[], str] | None = None,
     report: Callable[[str, object], None] | None = None,
-    cancellation_requested: Callable[[], bool] | None = None,
     recent_selection: RecentSelection | None = None,
+    chat_presence: Callable[[], str] | None = None,
 ) -> RuntimeState:
     # 대기 중인 다음 메시지와 직접 중단을 구별한다. 입력 평가까지 진행했다면
     # 그 입력과 중단 사실도 남겨, 다음 대화에서 어느 입력에 예측을 썼는지 혼동하지 않게 한다.
+    origin = stimulus.origin
+    user_message = stimulus.message
+    is_dream = origin == "dream"
+    source_ids = stimulus.source_ids or []
     cancel_notice = "답변을 만들기 전에 작업을 멈췄어요."
 
-    def cancelled_before_inference() -> bool:
-        if not cancellation_requested or not cancellation_requested():
+    interrupted_by = ""
+
+    def interrupted(*, starting: bool = False) -> bool:
+        nonlocal interrupted_by
+        reason = interruption() if interruption else ""
+        # 연달아 보낸 질문도 순서대로 한 번은 처리한다. 새 입력은 자율 사고와 추가 판단에 우선한다.
+        if starting and user_message and reason in {"input", "command"}:
             return False
-        if report:
-            report("notice", cancel_notice)
-        return True
+        interrupted_by = reason
+        return bool(reason)
 
-    if cancelled_before_inference():
-        if report:
-            report("cycle_end", {"origin": "user" if user_message else "thought", "reason": "interrupted",
-                                 "stage": "before_retrieval"})
-        return runtime_state
     body = runtime_state.body_state
-    if not user_message and (
-        not body.can_think or runtime_state.last_experience.get("model_read") is False
-        or (should_interrupt and should_interrupt())
-    ):
-        return runtime_state
-
     started_at = time.monotonic()
-    body.update_social_need(started_at)
     # 한 작업을 시작할 때의 한도를 기록합니다. 마지막 호출은 관찰한 결과를 정리할 수 있게 남겨 둡니다.
     max_calls, call_tokens = cortex.MAX_REASONING_CALLS, cortex.MAX_CALL_TOKENS
     deadline = started_at + cortex.MAX_TURN_SECONDS
-    internal_recall = bool(trauma_memory or flashback_memory) and not user_message
-    internal_activity = not (user_message or visual_summary) and bool(
-        trauma_memory or flashback_memory or initial_thought
-    )
-    origin = (
-        "user" if user_message else "dream" if is_dream else "recall" if internal_recall
-        else "thought" if internal_activity else "observation"
-    )
-    last_experience = runtime_state.last_experience if user_message else {}
+    # 직전 활동과 방금 마친 한 단계는 수명이 다르다. 새 판단이 첫 단서를 덮지 않게 한다.
+    before_activity = runtime_state.last_experience
+    previous_experience = _saved_experience(before_activity)
+    last_experience = runtime_state.last_experience
+    current_cue = _peek_thought_cue(runtime_state)
     episode_body_before = _body_snapshot(body)
     if report:
         report("cycle_start", {"origin": origin, "input": user_message, "body": episode_body_before,
-                               "source_ids": source_ids or [], "cue": initial_thought, "limits": _reasoning_limits(cortex)})
+                               "source_ids": source_ids, "cue": current_cue, "limits": _reasoning_limits(cortex)})
 
     def trace_end(reason: str, **details: object) -> None:
         if report:
@@ -615,26 +582,38 @@ def _run_reasoning_cycle(
                                  "arousal": emotion_net.arousal, "valence": emotion_net.valence,
                                  "mood": emotion_net.mood, "reason": reason, **details})
 
+    def stop_before_evaluation(stage: str) -> bool:
+        if not interrupted(starting=True):
+            return False
+        if report:
+            report("finish", {"origin": origin, "reason": "interrupted", "interruption": interrupted_by,
+                              "calls": 0, "seconds": round(time.monotonic() - started_at, 2)})
+            if user_message:
+                report("notice", cancel_notice)
+        trace_end("interrupted", stage=stage, interruption=interrupted_by)
+        return True
+
+    if stop_before_evaluation("before_retrieval"):
+        return runtime_state
+
     # 화면을 읽지 못한 사실은 질문에 답할 때만 알려 주고, 관찰·기억으로 쓰지 않는다.
-    screen_context = visual_summary
-    if visual_summary in VisualObserver.UNAVAILABLE_SUMMARIES:
-        visual_summary = ""
-    memory_query = user_message or trauma_memory or flashback_memory or visual_summary
-    # 회상 단서는 이미 읽었습니다. 같은 자료로 검색을 반복해 비용과 꿈을 증폭하지 않습니다.
-    initial_retrieval = MemoryRetrieval([], []) if internal_activity else hippocampus.retrieve_memory(
+    screen_context = stimulus.screen
+    visual_summary = "" if screen_context in VisualObserver.UNAVAILABLE_SUMMARIES else screen_context
+    memory_query = user_message or visual_summary
+    # 이미 꺼낸 기억은 그것을 다시 검색해 증폭하지 않는다. 이후에는 누구나 새 질문으로 조회할 수 있다.
+    initial_retrieval = hippocampus.retrieve_memory(
         memory_query, current_arousal=emotion_net.arousal, current_mood=emotion_net.mood,
-    )
+    ) if memory_query else MemoryRetrieval([], [])
     if report:
         if screen_context:
             report("screen", screen_context)
         if initial_retrieval.errors:
             report("retrieval_error", initial_retrieval.errors)
-    if cancelled_before_inference():
-        trace_end("interrupted", stage="initial_retrieval")
+    if stop_before_evaluation("initial_retrieval"):
         return runtime_state
     memory_context = initial_retrieval.memories
     past_memories = [item.text for item in memory_context]
-    used_source_ids = list(dict.fromkeys(source_ids or []))
+    used_source_ids = list(dict.fromkeys(source_ids))
     # 검색 순위는 질문뿐 아니라 당시 기분·각성에도 의존합니다. 세 입력이 같을 때만
     # 결과를 재사용해, 새 해석으로 상태가 바뀐 뒤에는 다른 기억을 찾을 여지를 둡니다.
     # 추가 조회는 후보 선택과 건수가 달라 초기 검색 결과를 재사용하지 않습니다.
@@ -645,9 +624,8 @@ def _run_reasoning_cycle(
     if recent_selection:
         recent_turns, omit_recent = recent_selection
     else:
-        recent_turns = _load_recent_context() if user_message else []
+        recent_turns = _load_recent_context()
         omit_recent = ()
-    recent_context = ""
     retrieved_memory_context = "\n".join(past_memories)
     has_external_observation = bool(
         user_message or (eye.enabled and visual_summary and visual_summary != runtime_state.last_visual_summary)
@@ -656,12 +634,12 @@ def _run_reasoning_cycle(
     # 그 차이를 새 외부 증거로 학습하지 않습니다. 기상 때 남길 드문 꿈의 단서로만 씁니다.
     prior_expectation = (
         runtime_state.previous_expected_emotions if user_message
-        else _current_emotion_distribution(emotion_net) if internal_activity or is_dream else None
+        else _current_emotion_distribution(emotion_net) if stimulus.recollection else None
     )
 
     def report_emotion_error(stage: str, error: Exception) -> None:
         message = f"{stage} 정서 평가를 마치지 못했습니다. {error}"
-        print(f"[System / ERROR] {message}")
+        log.exception(message)
         if report:
             report("error", message)
 
@@ -673,15 +651,16 @@ def _run_reasoning_cycle(
         except OSError as error:
             runtime_state.previous_expected_emotions = prior_expectation
             message = f"예측 사용 여부를 저장할 수 없어 입력 처리를 멈췄습니다. 저장 폴더를 확인해 주세요. {error}"
-            print(f"[System / ERROR] {message}")
+            log.exception(message)
             if report:
                 report("error", message)
             trace_end("state_error", stage="prediction_consumption")
             return runtime_state
 
     input_assessment = {}
+    emotion_available = True
     memory_has_observation = has_external_observation
-    if internal_activity and not internal_recall:
+    if not (memory_query or stimulus.recollection):
         # 이미 평가한 생각은 문맥으로만 잇고, 새로 떠오른 해석을 아래에서 한 번 평가합니다.
         emotion_token, current_arousal, surprise = emotion_net.to_prompt_token(), emotion_net.arousal, 0.0
     else:
@@ -690,14 +669,13 @@ def _run_reasoning_cycle(
                 visual_summary=visual_summary,
                 user_message=user_message,
                 internal_thought="",
-                is_silence=is_silence_event,
                 expected_emotions=prior_expectation,
-                trauma_memory=trauma_memory,
-                flashback_memory=flashback_memory,
+                recollection=stimulus.recollection,
                 retrieved_memory_context=retrieved_memory_context,
                 allow_learning=has_external_observation, assessment=input_assessment if report else None,
             )
         except Exception as error:
+            emotion_available = False
             report_emotion_error("입력", error)
             memory_has_observation = False
             emotion_token, current_arousal, surprise = emotion_net.to_prompt_token(), emotion_net.arousal, 0.0
@@ -705,7 +683,7 @@ def _run_reasoning_cycle(
             body.absorb_emotional_state(valence=emotion_net.valence, surprise=surprise, arousal_hint=current_arousal)
 
     # 예측은 해당 관찰 한 번에만 씁니다. 도구 결과를 본 뒤 다음 출력의 예측으로 소급 채점하지 않습니다.
-    expected_emotions = None if user_message else runtime_state.previous_expected_emotions
+    next_user_prediction = None
     memory_emotion = (emotion_token, current_arousal, surprise, emotion_net.valence, prior_expectation)
     inner_event_emotion = (emotion_token, current_arousal, surprise, emotion_net.valence)
     dream_thought = ""
@@ -716,17 +694,21 @@ def _run_reasoning_cycle(
     tool_results: list[ToolResult] = []
     writes = runtime_state.pending_writes
     pending_tool = last_experience.get("tool_result", {}) if last_experience.get("model_read") is False else {}
+    # 조회 직후 중단된 경우, 첫 정상 판단까지 결과를 건넨다. 이전 조회를 새 자극으로 평가하지 않는다.
+    if runtime_state.unread_recall:
+        # 같은 사건이 자동 검색에도 나오면 직접 열어 둔 원문과 현재 해석을 함께 보낸다.
+        memory_context = _merge_recalled_memories(runtime_state.unread_recall, memory_context)
     pending_memory = _record_memory(pending_tool)
     if pending_memory is not None:
         # 중단 전에 읽은 파일을 다시 열거나 과금하지 않고, 아직 못 읽은 본문을 판단에 전달합니다.
         memory_context = _merge_recalled_memories([pending_memory], memory_context)
-        past_memories = [item.text for item in memory_context]
-        retrieved_memory_context = "\n".join(past_memories)
+    past_memories = [item.text for item in memory_context]
     if pending_tool.get("name") in WRITE_TOOLS and pending_tool.get("status") in {"success", "unknown"}:
         # 이전 버전이 남긴 마지막 미확인 결과도 같은 방식으로 보호한다.
         try:
-            key = _write_request_key(pending_tool["name"], _coerce_tool_args(pending_tool.get("args")), notepad)
-            writes.setdefault(key, f"{pending_tool['name']}: {pending_tool['status']}")
+            args = _coerce_tool_args(pending_tool.get("args"))
+            key = _write_request_key(pending_tool["name"], args, notepad)
+            writes.setdefault(key, f"{_write_summary(pending_tool['name'], args)}: {pending_tool['status']}")
         except ValueError:
             pass
     inherited_writes = dict(writes)
@@ -734,14 +716,38 @@ def _run_reasoning_cycle(
     generated_tokens = prompt_tokens = reasoning_calls = 0
     tokens_known = prompt_tokens_known = True
     finish_only_reason = last_decision_limit = ""
-    response_text = inner_monologue = notice = ""
-    last_private_thought, same_thought_count = "", 0
+    response_text = inner_monologue = notice = unspoken = ""
+    reply_time = reply_end = ""
+    # 끝난 문답과 지금 이어 가는 생각은 별도 창으로 둔다. 긴 풀이가 대화를 밀어내지 않는다.
+    step_limit = cortex.RECENT_STEP_LIMIT
+    # 한 작업이 끝날 때까지 실행 결과와 당시 선택을 같은 단계에 둔다. 생각만 설정한 수만큼 읽는다.
+    steps: list[tuple[int, dict]] = []
+    runtime_state.recent_activity = deque(runtime_state.recent_activity, maxlen=step_limit)
+    cue_text = f"[Dream thought] {current_cue}" if current_cue and runtime_state.recall_cue_from_dream else current_cue
+    previous_thought = cue_text or runtime_state.previous_inner_monologue
+    # 문답에 이미 있는 질문은 이전 목표로 한 번 더 보내지 않는다. 미확인 결과의 맥락은 보존한다.
+    if previous_thought and excerpt(previous_thought, STEP_THOUGHT_CHARS) == previous_experience.get("thought"):
+        del previous_experience["thought"]
+    if recent_turns and len(recent_turns) not in omit_recent and not pending_tool:
+        latest = recent_turns[-1]
+        if previous_experience.get("goal") == latest.get("dad"):
+            previous_experience.pop("goal", None)
+        # 끝난 문답에 담긴 짧은 생각은 그 문답에 남겨 후속 추론에서도 같은 출처로 읽게 한다.
+        if latest.get("thought"):
+            if previous_experience.get("thought") == latest["thought"]:
+                del previous_experience["thought"]
+            if previous_thought == latest["thought"] and (stimulus.text or stimulus.screen):
+                previous_thought = ""
+    recent_context = _format_recent_context(
+        recent_turns, omit=omit_recent, exclude_thoughts=(previous_thought, previous_experience.get("thought", "")),
+    )
     stop_reason = "budget"
+    format_issue = ""
     completed = False
 
     def save_progress(*, publish: bool = True) -> bool:
         if user_message:
-            runtime_state.previous_expected_emotions = expected_emotions
+            runtime_state.previous_expected_emotions = next_user_prediction
             runtime_state.previous_inner_monologue = inner_monologue
             runtime_state.last_response = response_text
             runtime_state.last_notice = notice
@@ -753,7 +759,7 @@ def _run_reasoning_cycle(
             runtime_state.last_inner_event = {
                 "kind": origin, "thought": dream_thought if is_dream else inner_monologue, "response": response_text,
                 "source_ids": dream_sources if is_dream else used_source_ids,
-                "source_excerpt": (trauma_memory or flashback_memory)[:600],
+                "source_excerpt": stimulus.recollection[:600],
                 "surprise": peak_surprise, "valence": valence, "arousal": arousal,
                 "emotion_token": token, "tool_result": _tool_results_for_memory(tool_results, salient_tool_index),
                 "experience": last_experience,
@@ -771,7 +777,7 @@ def _run_reasoning_cycle(
                 report("state", saved)
         except OSError as error:
             message = f"진행 상황을 저장할 수 없습니다. {error}"
-            print(f"[System / ERROR] {message}")
+            log.exception(message)
             if report:
                 report("error", message)
             return False
@@ -779,13 +785,16 @@ def _run_reasoning_cycle(
 
     def save_recent() -> bool:
         try:
+            # 여러 번 말해도 문답 한 칸만 쓴다. 후속 판단 도중 앱이 닫혀도 이미 전한 말은 남긴다.
             _append_recent_context(
                 dad_message=user_message, baby_response=response_text, inner_monologue=inner_monologue, notice=notice,
+                previous_turns=recent_turns, input_time=stimulus.input_time,
+                reply_time=reply_time, reply_end=reply_end,
             )
             return True
         except (OSError, ValueError, RuntimeError) as error:
             message = f"최근 대화를 저장하지 못했습니다. 저장 폴더를 확인해 주세요. {error}"
-            print(f"[System / ERROR] {message}")
+            log.exception(message)
             if report:
                 report("error", message)
             return False
@@ -795,11 +804,7 @@ def _run_reasoning_cycle(
     ) -> tuple[ToolResult, str]:
         """쓰기 직전 상태와 실제 결과를 구분한다. 두 번째 반환값은 즉시 중단할 사유다."""
         if write_key:
-            if name in NOTE_WRITES:
-                label = args.get("id", "new")
-            else:
-                label = _fact_args(args)[0] if name == "write_fact" else _diary_args(args)[0]
-            summary = f"{name} ({label[:120]})"
+            summary = _write_summary(name, args)
             # 파일 반영 직후 종료될 수 있어, 먼저 미확인 상태를 저장할 수 있어야 쓴다.
             unknown = ToolResult(name, args, "unknown", "Write may have been applied. Check before retrying.")
             writes[write_key] = f"{summary}: unknown"
@@ -811,7 +816,7 @@ def _run_reasoning_cycle(
 
         # 정서 평가나 상태 저장을 기다리던 중에도 중단 요청이 올 수 있다.
         stop = ""
-        if should_interrupt and should_interrupt():
+        if interrupted():
             stop = "interrupted"
             outcome = ToolResult(name, args, "blocked", "Not executed: task interrupted.")
         elif time.monotonic() >= deadline:
@@ -827,17 +832,10 @@ def _run_reasoning_cycle(
         return outcome, stop
 
     for call_index in range(max_calls):
-        if call_index == 0 and cancelled_before_inference():
-            if user_message:
-                notice = cancel_notice
-                recent_saved = save_recent()
-                state_saved = save_progress()
-                trace_end("interrupted", stage="before_inference", state_saved=state_saved, recent_saved=recent_saved)
-            else:
-                trace_end("interrupted", stage="before_inference")
-            return runtime_state
-        if (call_index > 0 or not user_message) and should_interrupt and should_interrupt():
+        if interrupted(starting=call_index == 0):
             stop_reason = "interrupted"
+            if call_index == 0 and user_message:
+                notice = cancel_notice
             break
         if remaining_tokens <= 0:
             stop_reason = "budget"
@@ -856,78 +854,80 @@ def _run_reasoning_cycle(
         allow_continuation = not finish_only_reason
         call_token_limit = min(call_tokens, remaining_tokens)
         previous_burden = runtime_state.burden
-        previous_thought = inner_monologue
-        current_cue = _peek_thought_cue(runtime_state) if call_index == 0 else ""
-        if call_index == 0:
-            previous_thought = initial_thought or current_cue
-            # 검색에는 원래 생각을 쓰고, 모델에는 그 생각이 꿈에서 왔는지도 알려 준다.
-            if current_cue and previous_thought == current_cue and runtime_state.recall_cue_from_dream:
-                previous_thought = f"[Dream thought] {previous_thought}"
-            if user_message and not previous_thought:
-                previous_thought = runtime_state.previous_inner_monologue
         facts_context = notepad.get_all()
-        previous_experience = last_experience
-        if user_message and inherited_writes:
-            previous_experience = {**last_experience, "writes_before_interruption": list(inherited_writes.values())}
-        # 직전 판단에 이미 들어 있는 생각을 또 강조하지 않는다. 화면에도 실제로 보낸 단서만 남긴다.
-        if previous_thought == previous_experience.get("thought"):
-            previous_thought = ""
-        elif previous_thought and excerpt(previous_thought, STEP_THOUGHT_CHARS) == previous_experience.get("thought"):
-            previous_experience = dict(previous_experience)
-            del previous_experience["thought"]
-        if user_message:
-            recent_context = _format_recent_context(
-                recent_turns, omit=omit_recent,
-                exclude_thoughts=(previous_thought, previous_experience.get("thought", "")),
-            )
+        step_context = _steps_for_prompt(steps, step_limit, recall_feedback)
         call_started = time.monotonic()
         remaining_seconds = deadline - call_started
         if remaining_seconds <= 0:
             stop_reason = "time_limit"
             break
-        body.update_social_need(call_started)
+        # 현재 입력이 생각 자체이면 그 주제는 이어진다. 다른 활동의 단서는 첫 판단 뒤 일반 이력으로만 남는다.
+        cue = previous_thought if not call_index or not (stimulus.text or stimulus.screen) else ""
+        activity_context = _recent_activity_context(
+            runtime_state, call_started, current_cue if cue else "", limit=max(0, step_limit - len(steps)),
+            seconds=cortex.RECENT_ACTIVITY_SECONDS, pending_tool=pending_tool,
+        )
+        if user_message and not call_index and inherited_writes:
+            # 재시작 등으로 중간 단계가 사라진 경우에만 첫 판단에서 쓰기 결과를 보충한다.
+            receipts = _missing_write_receipts(inherited_writes, pending_tool, activity_context, max_calls)
+            if receipts:
+                previous_experience["writes_before_interruption"] = receipts
         body_before_reasoning = _body_snapshot(body)
         if report:
             report("reasoning", call_index + 1)
+        # 창 상태는 판단 직전에만 살핀다. 새 메시지나 교류, 기억 검색의 근거로 세지 않는다.
+        presence = ""
+        if chat_presence and cortex.CHAT_PRESENCE_IN_PROMPT and not (body.asleep or is_dream):
+            presence = chat_presence()
         result = cortex.process(
-            emotion_token=emotion_token, visual_summary=screen_context, past_memories=past_memories,
-            user_message=user_message, previous_thought=previous_thought,
-            is_silence_event=is_silence_event, current_mood=emotion_net.mood,
-            trauma_memory=trauma_memory, flashback_memory=flashback_memory, recent_context=recent_context,
+            emotion_token=emotion_token, stimulus=stimulus, past_memories=past_memories,
+            previous_thought=cue, current_mood=emotion_net.mood,
+            recent_context=recent_context, activity_context=activity_context, chat_presence=presence,
             facts_context=facts_context,
             body_state_context=body.to_prompt_context(),
             previous_experience=previous_experience or None,
-            same_turn=call_index > 0,
-            tool_feedback=[asdict(item) for item in tool_results],
-            allow_tools=allow_continuation, allow_continuation=allow_continuation, is_dream=is_dream,
-            recall_feedback=recall_feedback, allow_recall=allow_continuation,
-            max_tokens=call_token_limit, timeout=min(cortex.REQ_TIMEOUT, remaining_seconds),
+            preceding_step=last_experience if call_index else None, recent_steps=step_context,
+            allow_continuation=allow_continuation, recall_feedback=recall_feedback,
+            has_unread_recall=bool(runtime_state.unread_recall),
+            max_tokens=call_token_limit, remaining_seconds=remaining_seconds,
             remaining_calls=max_calls - call_index if call_index else None,
         )
-        # 같은 시간 초과라도 작업 전체와 이번 응답 중 실제로 적용한 한도를 구분합니다.
-        if result.status == "timeout" and remaining_seconds <= cortex.REQ_TIMEOUT:
-            result.status = "time_limit"
+        error_notice = result.error_notice or result.error
         call_finished = time.monotonic()
-        body.update_social_need(call_finished)
+        # 다음 사용자 반응은 마지막으로 전한 말에서 예측한다. 끝까지 말하지 않으면 침묵을 고른 때다.
+        if result.status != "ok":
+            target = None
+        elif result.tool_requested:
+            target = "tool"
+        elif result.recall_query or result.recall_error or (
+            not result.response_text and (result.continue_thinking or response_text)
+        ):
+            target = "intermediate"
+        else:
+            target = "user" if user_message else "internal"
         if report:
             call_seconds = call_finished - call_started
             # 꿈·회상의 시작 단서와 재시작 뒤 넘겨받은 결과는 이번 검색 목록 밖에 있다.
-            if call_index == 0 and internal_activity:
+            if call_index == 0 and not memory_query:
                 report("seed", {
-                    "origin": origin, "source_ids": source_ids or [],
-                    "excerpt": trauma_memory or flashback_memory, "cue": previous_thought,
+                    "origin": origin, "source_ids": source_ids,
+                    "excerpt": stimulus.recollection, "cue": current_cue,
                 })
             if call_index == 0 and pending_tool:
                 report("previous_tool", {
                     "name": pending_tool.get("name"), "status": pending_tool.get("status"),
+                    "args": ReasoningEngine.experience_for_prompt(pending_tool).get("args"),
                     "result": pending_tool.get("result"),
                 })
             inference = {
-                "index": call_index + 1, "status": result.status, "error": result.error or None,
+                "index": call_index + 1, "origin": origin, "status": result.status, "error": error_notice or None,
                 "model": cortex.model_name, "finish_only_reason": finish_only_reason,
-                "social_need_in_prompt": bool(body.SOCIAL_NEED_IN_PROMPT),
-                **({"prior_same_thoughts": same_thought_count,
-                    "repetition_in_prompt": bool(cortex.REPETITION_IN_PROMPT)} if same_thought_count >= 2 else {}),
+                "input_time": stimulus.input_time,
+                "contact_preference_in_prompt": bool(cortex.CONTACT_PREFERENCE_IN_PROMPT),
+                **({"chat_presence": presence} if presence else {}),
+                "contact_preference": cortex.CONTACT_PREFERENCE,
+                "recent_count": len(recent_turns) - len(omit_recent),
+                "recent_steps": step_context,
                 "seconds": round(call_seconds, 2),
                 "prompt_tokens": result.prompt_tokens, "generated_tokens": result.generated_tokens,
                 "cached_tokens": result.cached_tokens, "prompt_ns": result.prompt_ns,
@@ -938,7 +938,8 @@ def _run_reasoning_cycle(
                 "remaining_seconds_before": round(remaining_seconds, 2),
                 # 도구 실행 뒤 수첩이 달라질 수 있다. 매번 원문을 복사하지 않고 실제 입력 종류를 남긴다.
                 "context_sources": [
-                    key for key, data in (("recent", len(recent_turns) > len(omit_recent)), ("facts", facts_context)) if data
+                    key for key, data in (("recent", len(recent_turns) > len(omit_recent)),
+                                          ("activity", activity_context), ("facts", facts_context)) if data
                 ],
                 "memories": [
                     {**asdict(item), "text": text,
@@ -949,29 +950,24 @@ def _run_reasoning_cycle(
                 ],
             }
             if result.status == "ok":
-                # 각 호출에서 모델이 반환한 작업 메모만 화면에 보낸다. 별도 추론이나 기억 저장은 없다.
-                if result.tool_requested:
-                    target = "tool"
-                elif result.continue_thinking or result.recall_query or result.recall_error:
-                    target = "intermediate"
-                else:
-                    target = "user" if user_message else "internal"
                 inference.update(
                     thought=result.inner_monologue, continue_thinking=result.continue_thinking,
                     burden=result.burden, prediction=result.expected_emotions,
                     prediction_issue=result.prediction_issue, prediction_target=target,
                 )
-            if call_index == 0 and user_message:
-                if omit_recent:
-                    inference["omitted_recent"] = list(omit_recent)
+            if omit_recent:
+                inference["omitted_recent"] = list(omit_recent)
+            if call_index and activity_context:
+                inference["earlier_activity"] = activity_context
+            if call_index == 0:
                 if input_assessment:
                     inference["assessment"] = input_assessment
-                if prior_expectation is not None and memory_has_observation:
+                if user_message and prior_expectation is not None and memory_has_observation:
                     inference.update(previous_prediction=prior_expectation, input_surprise=surprise)
-                # 답을 받은 뒤에는 최근 대화와 수첩이 달라질 수 있다. 첫 요청에 넣은
-                # 단서를 그 질문에만 붙인다. 실행 상태나 다음 모델 입력에는 다시 저장하지 않는다.
+                # 이후 수첩과 최근 대화가 달라져도 시작 시점에 읽은 내용은 확인할 수 있게 한다.
                 inference["initial_context"] = {
                     "recent": recent_context, "facts": facts_context, "cue": previous_thought,
+                    "activity": activity_context,
                     "experience": ReasoningEngine.experience_for_prompt(previous_experience),
                 }
             report("inference", inference)
@@ -989,13 +985,8 @@ def _run_reasoning_cycle(
             remaining_tokens -= result.generated_tokens
 
         step = {
-            "goal": excerpt(
-                user_message or initial_thought
-                or (result.inner_monologue if internal_activity and result.status == "ok" else "")
-                or ("Self-directed recall" if internal_activity else "Observation"),
-                400,
-            ),
-            "kind": "thinking", "origin": origin,
+            **({"goal": excerpt(user_message, 400)} if user_message else {}),
+            "kind": "thinking", "origin": origin, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
             "thought": excerpt(result.inner_monologue, STEP_THOUGHT_CHARS) if result.status == "ok" else "",
             "burden_before": previous_burden,
             "burden": result.burden,
@@ -1011,7 +1002,10 @@ def _run_reasoning_cycle(
                 last_experience["followup_failure"] = step
             else:
                 last_experience = step
-            print(f"[System] Reasoning stopped: {result.error or result.status}")
+            if result.status == "invalid":
+                format_issue = error_notice
+            if result.status in ("invalid", "truncated"):
+                log.warning("추론 중단 · %s · %d번째 추론 · %s", cortex.model_name, call_index + 1, error_notice)
             break
 
         inner_monologue = result.inner_monologue
@@ -1019,7 +1013,7 @@ def _run_reasoning_cycle(
         # 정상 판단에 실제로 전달한 기억만 새 생각의 출처로 잇습니다. 조회 뒤 중단됐거나
         # 모델 응답이 실패한 경우 아직 읽지 못한 기록을 생각의 근거로 붙이지 않습니다.
         used_source_ids = list(dict.fromkeys(used_source_ids + [item.memory_id for item in memory_context]))
-        thought_text = ""
+        thought_text = result.inner_monologue
         if result.display_only:
             tool_name, tool_args = "", {}
             recall_query = ""
@@ -1033,39 +1027,39 @@ def _run_reasoning_cycle(
                 break
             recall_query = result.recall_query if not tool_name else ""
             recall_error = result.recall_error if not tool_name else ""
-            thought_payload = parse_complete_json_object(result.raw_output)
-            if thought_payload is not None and isinstance(thought_payload.get("thought"), str):
-                # 실패하거나 표시용으로 복구한 응답은 아직 읽지 못한 생각을 소비하지 않습니다.
-                if current_cue:
-                    _take_thought_cue(runtime_state)
-                thought_text = ReasoningEngine._sanitize_model_text(thought_payload["thought"])
+            runtime_state.unread_recall = []
+            # 첫 정상 판단이 단서를 한 번 소비한다. 새 생각이 없으면 예전 생각을 되살리지 않는다.
+            if call_index == 0 or thought_text:
                 _remember_thought_cue(runtime_state, thought_text, from_dream=is_dream)
-        # 한 꿈·회상 안에서 확인할 수 있는 사실만 다음 판단에 보낸다.
-        # 같은 주제의 검산이나 말만 바꾼 반복까지 코드가 판정하지 않는다.
-        if internal_activity:
-            private = thought_text if result.continue_thinking and not (tool_name or recall_query or recall_error) else ""
-            same_thought_count = same_thought_count + 1 if private and private == last_private_thought else int(bool(private))
-            last_private_thought = private
-            if same_thought_count >= 2 and cortex.REPETITION_IN_PROMPT:
-                step["consecutive_identical_thoughts"] = same_thought_count
-        if not user_message and last_experience.get("tool_result"):
-            # 이 정상 호출이 실제 결과를 읽었습니다. 이후 자율 생각이 그 반환값을 지우지 않습니다.
-            runtime_state.last_experience["model_read"] = True
+            steps.append((call_index + 1, step))
+        if last_experience.get("model_read") is False:
+            # 성공한 판단이 실제 결과를 읽은 뒤에만 미확인 표시를 지운다.
+            last_experience["model_read"] = True
+            if not user_message:
+                if last_experience is before_activity:
+                    before_activity = {}
+                runtime_state.last_experience = before_activity
+        # 첫 판단 뒤에는 예전 질문·몸 상태를 반복하지 않는다. 실행된 결과는 이번 작업 동안 남긴다.
+        previous_experience = (
+            {k: previous_experience[k] for k in ("time", "tool_result") if k in previous_experience}
+            if pending_tool else {}
+        )
         last_experience = step
 
         thought_assessment = {}
-        if thought_text and (internal_activity or not tool_name):
+        if thought_text:
             # 답변·침묵으로 끝나는 새 해석도 한 번 반영합니다. 원래 사건을 다시 섞거나
             # 외부 경험으로 학습하지 않으며, 복구용 표시 문구는 새 생각으로 쓰지 않습니다.
             try:
                 emotion_token, current_arousal, surprise = emotion_net.evaluate(
                     visual_summary="", user_message="", internal_thought=thought_text,
-                    is_silence=False, expected_emotions=_current_emotion_distribution(emotion_net), allow_learning=False,
+                    expected_emotions=_current_emotion_distribution(emotion_net), allow_learning=False,
                     assessment=thought_assessment if report else None,
                 )
                 body.absorb_emotional_state(
                     valence=emotion_net.valence, surprise=surprise, arousal_hint=current_arousal,
                 )
+                emotion_available = True
                 # 꿈의 단서·도구 거절에 대한 놀람을 생각에 붙이지 않는다. 마지막 생각은 회상 단서로 이어간다.
                 if (is_dream and not dream_thought) or surprise > inner_event_emotion[2]:
                     inner_event_emotion = (emotion_token, current_arousal, surprise, emotion_net.valence)
@@ -1077,6 +1071,7 @@ def _run_reasoning_cycle(
                 # 선택적인 정서 갱신 실패가 이미 완성된 판단·답변을 버리게 하지는 않습니다.
                 step["emotion_error"] = str(error)[:300]
                 thought_assessment = {"kind": "internal", "learning_reason": "failed", "failure": str(error)[:300]}
+                emotion_available = False
                 report_emotion_error("생각", error)
 
         if report:
@@ -1084,26 +1079,71 @@ def _run_reasoning_cycle(
                 "index": call_index + 1, "assessment": thought_assessment,
                 "body_before": body_before_reasoning, "body_after": _body_snapshot(body),
                 "burden_before": previous_burden, "burden": result.burden,
-                "skipped": "tool_pending" if tool_name and not internal_activity else "no_thought" if not thought_text else None,
+                "skipped": None if thought_text else "no_thought",
             })
             # 추가 사고도 현재 수치를 바로 보여 준다. 화면 갱신 때문에 저장·평가를 다시 하지 않는다.
             live_state = _runtime_payload(eye, emotion_net, runtime_state)
             live_state.update(emotion_token=emotion_token, surprise=surprise)
             report("state", live_state)
 
+        if not (tool_name or recall_query or recall_error):
+            # 새 말은 다음 판단의 입력이다. 아직 보내지 않은 말은 다른 생각처럼 잠시 남긴다.
+            # 상태 조회 같은 명령만 기다린다면 이미 완성한 대화 답변은 그대로 전한다.
+            if interrupted() and not (interrupted_by == "command" and user_message and result.response_text):
+                if interrupted_by == "input" and not is_dream and not result.display_only:
+                    unspoken = result.response_text
+                stop_reason = "interrupted"
+                break
+            # 말은 지금 전한다. 같은 작업에서 이어지는 판단은 남은 시간과 횟수를 그대로 쓴다.
+            if target == "user":
+                next_user_prediction = result.expected_emotions
+            if result.response_text:
+                step["kind"] = "reply"
+                step["dream_response" if is_dream else "spoken"] = excerpt(
+                    result.response_text, RECENT_CONTEXT_FIELD_CHARS,
+                )
+                step["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                if not reply_time:
+                    reply_time = step["time"]
+                else:
+                    reply_end = step["time"]
+                response_text = "\n".join(filter(None, (response_text, result.response_text)))
+                if report and not is_dream:
+                    report("baby", result.response_text)
+            if not result.continue_thinking:
+                if not result.response_text:
+                    step["kind"] = "rest"
+                # 도중에 한 말과 마지막 판단을 구분한다. 말을 건넨 뒤 조용히 멈출 수도 있다.
+                stop_reason = "answered" if result.response_text else "quiet"
+                if not response_text and not thought_text:
+                    _remember_thought_cue(runtime_state, "")
+                completed = True
+                break
+            if not allow_continuation:
+                stop_reason = finish_only_reason
+                break
+            if result.response_text and not is_dream:
+                if user_message:
+                    save_recent()
+                if not save_progress():
+                    stop_reason = "state_error"
+                    break
+            continue
+
+        # 조회와 도구 모두 결과를 읽을 다음 판단이 있어야 시작한다.
+        block_reason = ""
+        if interrupted():
+            stop_reason, block_reason = "interrupted", "Task interrupted."
+        elif time.monotonic() >= deadline:
+            stop_reason, block_reason = "time_limit", "Task time limit reached."
+        elif finish_only_reason:
+            stop_reason, block_reason = finish_only_reason, "Only a final response or silence was allowed."
+        elif remaining_tokens < call_tokens:
+            stop_reason, block_reason = "budget", "No follow-up decision is available in this turn."
+
         if recall_query or recall_error:
-            # 조회는 내부 사고입니다. 계산기/쓰기 권한이나 ToolResult의 외부 관찰 학습을
-            # 거치지 않지만, 결과를 읽을 다음 호출과 현재 몸의 여력은 있어야 합니다.
-            block_reason = ""
-            if should_interrupt and should_interrupt():
-                stop_reason, block_reason = "interrupted", "Task interrupted."
-            elif finish_only_reason:
-                stop_reason, block_reason = finish_only_reason, "Only a final response or silence was allowed."
-            elif time.monotonic() >= deadline:
-                stop_reason, block_reason = "time_limit", "Task time limit reached."
-            elif call_index == max_calls - 1 or remaining_tokens < call_tokens:
-                stop_reason, block_reason = "budget", "No follow-up decision is available in this turn."
-            elif not body.can_think:
+            # 기억 조회는 도구의 실행 권한이나 외부 관찰 학습을 거치지 않는다.
+            if not block_reason and not body.can_think:
                 stop_reason, block_reason = "rest", "The body needs rest before further retrieval."
             if block_reason or recall_error:
                 recall_feedback = {
@@ -1145,11 +1185,10 @@ def _run_reasoning_cycle(
                 original, = recalled
                 text = original.text + "\nCurrent interpretation of this record: " + retrieval.current_interpretation
                 recalled = [replace(original, text=text)]
+            runtime_state.unread_recall = recalled
             memory_context = _merge_recalled_memories(recalled, memory_context)
             past_memories = [item.text for item in memory_context]
-            retrieved_memory_context = "\n".join(past_memories)
             recall_finished = time.monotonic()
-            body.update_social_need(recall_finished)
             recall_feedback = _memory_lookup_feedback(
                 recall_query, retrieval, recall_finished - recall_started, cached=cached,
             )
@@ -1160,7 +1199,7 @@ def _run_reasoning_cycle(
                 new_source_count=len(set(recall_feedback["source_ids"]).difference(used_source_ids)),
             )
             step.update(
-                kind="recall", recall_result=recall_feedback,
+                kind="recall", recall_result=recall_feedback, time=time.strftime("%Y-%m-%d %H:%M:%S"),
                 body_after_recall=_body_snapshot(body),
             )
             if report:
@@ -1173,21 +1212,6 @@ def _run_reasoning_cycle(
                 break
             continue
 
-        if not tool_name:
-            if result.response_text or not result.continue_thinking:
-                response_text = result.response_text
-                step["kind"] = "reply" if response_text else "rest"
-                expected_emotions = result.expected_emotions
-                stop_reason = "answered" if response_text else "quiet"
-                if not response_text and not thought_text:
-                    _remember_thought_cue(runtime_state, "")
-                completed = True
-                break
-            if not allow_continuation:
-                stop_reason = finish_only_reason
-                break
-            continue
-
         previous_observation = runtime_state.last_experience
         body_before_action = _body_snapshot(body)
         step.update(
@@ -1195,21 +1219,15 @@ def _run_reasoning_cycle(
             body_before_action=body_before_action, model_read=False,
         )
         stop_after_result = False
+        repeated_write = None
         emotion_check_blocked = False
         # 정서적 예외 도구도 몸 상태와 허용 목록 검사는 통과해야 합니다.
         body_block = body.tool_block_reason(tool_name, is_dream=is_dream)
-        if should_interrupt and should_interrupt():
-            tool_result = ToolResult(tool_name, tool_args, "blocked", "Not executed: task interrupted.")
-            stop_reason, stop_after_result = "interrupted", True
-        elif time.monotonic() >= deadline:
-            tool_result = ToolResult(tool_name, tool_args, "blocked", "Not executed: task time limit reached.")
-            stop_reason, stop_after_result = "time_limit", True
-        elif finish_only_reason:
-            reason = "Only a final response or silence was allowed."
-            if finish_only_reason == "rest" and body_block:
-                reason = body_block
-            tool_result = ToolResult(tool_name, tool_args, "blocked", f"Not executed: {reason}")
-            stop_reason, stop_after_result = finish_only_reason, True
+        if block_reason:
+            if stop_reason == "rest" and body_block:
+                block_reason = body_block
+            tool_result = ToolResult(tool_name, tool_args, "blocked", f"Not executed: {block_reason}")
+            stop_after_result = True
         elif body_block:
             tool_result = ToolResult(tool_name, tool_args, "blocked", body_block)
             finish_only_reason = "after_tool"
@@ -1218,53 +1236,47 @@ def _run_reasoning_cycle(
                 tool_args = _coerce_tool_args(tool_args)
                 is_write = tool_name in WRITE_TOOLS
                 request_key = _write_request_key(tool_name, tool_args, notepad) if is_write else ""
+                if request_key in writes:
+                    receipt = writes[request_key]
+                    if not receipt.endswith(": success") or not _edit_changes_value(tool_name, tool_args, notepad):
+                        repeated_write = receipt
+            except OSError as error:
+                tool_result = ToolResult(tool_name, tool_args, "error", f"Could not verify the note. Not saved: {error}")
             except ValueError as error:
                 tool_result = ToolResult(tool_name, tool_args, "blocked", f"Not executed: {error}")
             else:
-                # 같은 쓰기는 재실행하지 않되, 계산과 읽기는 새 판단에 따라 다시 할 수 있습니다.
-                if request_key in writes:
+                if repeated_write is not None:
                     tool_result = ToolResult(
                         tool_name, tool_args, "blocked",
-                        f"Same write skipped. Earlier result: {writes[request_key]}. Check it before retrying.",
+                        f"Same write skipped. Earlier result: {repeated_write}. Check it before retrying.",
                     )
-                    finish_only_reason = "after_tool"
+                    if not repeated_write.endswith(": success"):
+                        finish_only_reason = "after_tool"
                 else:
-                    # 실행 여부를 정서로 판단하거나 일기에 당시 정서를 적을 때만 미리 평가합니다.
-                    # 내부 활동은 이미 반영한 해석을 씁니다.
-                    post_emotion_token, post_surprise = emotion_token, surprise
-                    if not internal_activity and (tool_name not in SAFE_TOOLS or tool_name == "write_diary_file"):
-                        try:
-                            post_emotion_token, _, post_surprise = emotion_net.peek_evaluate(
-                                visual_summary=visual_summary, user_message=user_message,
-                                internal_thought=inner_monologue, is_silence=is_silence_event,
-                                # 실행 전에는 지금 떠올린 생각과 직전 정서를 비교한다.
-                                # 도구 결과에 대한 예측은 실제 결과가 온 뒤에만 쓴다.
-                                expected_emotions=_current_emotion_distribution(emotion_net), trauma_memory=trauma_memory,
-                                flashback_memory=flashback_memory, retrieved_memory_context=retrieved_memory_context,
-                            )
-                        except Exception as error:
-                            report_emotion_error("도구 실행 전", error)
-                            emotion_check_blocked = tool_name not in SAFE_TOOLS
-                            post_emotion_token = "unavailable"
+                    # 방금 평가한 같은 생각을 시작 계기에 따라 다시 평가하지 않는다.
+                    emotion_check_blocked = not emotion_available and tool_name not in SAFE_TOOLS
                     if emotion_check_blocked:
                         tool_result = ToolResult(tool_name, tool_args, "blocked", "Not executed: emotion check failed.")
                         finish_only_reason = "after_tool"
-                    elif "FEAR" in post_emotion_token and post_surprise > 0.55 and tool_name not in SAFE_TOOLS:
+                    elif "FEAR" in emotion_token and surprise > 0.55 and tool_name not in SAFE_TOOLS:
                         tool_result = ToolResult(tool_name, tool_args, "blocked", "Not executed: Conscience Intercept Loop.")
                         finish_only_reason = "after_tool"
                     else:
-                        tool_result, stop = execute_tool(tool_name, tool_args, post_emotion_token, request_key)
+                        tool_result, stop = execute_tool(tool_name, tool_args, emotion_token, request_key)
                         if stop:
                             stop_reason, stop_after_result = stop, True
                         if tool_result.status == "unknown":
                             finish_only_reason = "after_tool"
 
-        body.update_social_need(time.monotonic())
-        step.update(tool_result=asdict(tool_result), body_after_action=_body_snapshot(body))
+        step.update(tool_result=asdict(tool_result), body_after_action=_body_snapshot(body),
+                    time=time.strftime("%Y-%m-%d %H:%M:%S"))
         control_stop = tool_result.status == "blocked" and stop_after_result
-        # 자율 사고의 미실행 사유는 활동에 남긴다. 읽을 결과가 없는데 다음 생각까지 막지 않는다.
-        # 쓰기 직전에 임시로 기록한 미확인 상태도 이때 원래 관찰로 되돌린다.
-        runtime_state.last_experience = previous_observation if control_stop and not user_message else step
+        # 실행하지 않은 제안에는 복구할 결과가 없다. 다음 자율 활동을 막거나 꿈을 복구하지 않는다.
+        if tool_result.status == "blocked":
+            step.pop("model_read")
+            runtime_state.last_experience = previous_observation
+        else:
+            runtime_state.last_experience = step
         tool_results.append(tool_result)
         if report:
             report("tool", {**asdict(tool_result), "draft": result.response_text})
@@ -1286,16 +1298,14 @@ def _run_reasoning_cycle(
             else:
                 memory_context = _merge_recalled_memories([record_memory], memory_context)
             past_memories = [item.text for item in memory_context]
-            retrieved_memory_context = "\n".join(past_memories)
-        expected_emotions = None  # 이 예측은 방금 반환된 결과에 소비됐습니다.
         # 긴 인자보다 실제 결과를 먼저 평가합니다. 실행·기록의 원래 ToolResult는 그대로입니다.
         observed_result = {"name": tool_result.name, "status": tool_result.status,
                            "result": tool_result.result, "args": tool_result.args}
         record_tool = tool_name in SELF_RECORD_TOOLS
         # 자기 서술이나 실행되지 않은 꿈속 제안이 도구에서 확인한 사실처럼 남지 않게 한다.
-        if record_tool or (is_dream and tool_result.status == "blocked"):
+        if record_tool or tool_result.status == "blocked":
             observed_result.pop("args")
-        observation_background = "" if record_tool or is_dream else f"Goal (background): {step['goal']}\n"
+        observation_background = f"Goal (background): {step['goal']}\n" if user_message and not record_tool else ""
         observation = (
             "Actual tool observation: " + json.dumps(observed_result, ensure_ascii=False)
             + "\n" + observation_background
@@ -1305,13 +1315,14 @@ def _run_reasoning_cycle(
         # 이전에 쓴 기록을 읽는 일은 새 외부 사건이 아닙니다. 읽은 내용에 대한
         # 새로운 해석은 다음 추론의 thought에서 평가하고, 같은 기록을 다시 학습하지 않습니다.
         # 정서 평가 자체가 실패해 실행을 막은 경우에도 그 실패를 외부 경험으로 학습하지 않는다.
-        # 중단 또는 마지막 판단 제한에 걸려 실행하지 않은 제안을 새 외부 사건으로 학습하지 않습니다.
+        # 중복 방지·중단·마지막 판단 제한으로 실행하지 않은 제안을 새 외부 사건으로 학습하지 않는다.
         # 실제 도구 오류와 실행 과정에서 받은 제약 피드백은 계속 평가합니다.
-        if record_memory is None and not emotion_check_blocked and not control_stop and stop_reason != "state_error":
+        if (record_memory is None and repeated_write is None and not emotion_check_blocked
+                and not control_stop and stop_reason != "state_error"):
             try:
                 tool_assessment = {}
                 emotion_token, current_arousal, surprise = emotion_net.evaluate(
-                    visual_summary="", user_message="", internal_thought="", is_silence=False,
+                    visual_summary="", user_message="", internal_thought="",
                     expected_emotions=result.expected_emotions, observation=observation,
                     assessment=tool_assessment if report else None,
                 )
@@ -1342,25 +1353,20 @@ def _run_reasoning_cycle(
         if stop_after_result:
             break
 
-    body.update_social_need(time.monotonic())
-    exchange = {}
     if completed:
-        if user_message and response_text and not is_dream and not body.asleep:
-            # 한 문답 안의 도구·추가 추론이나 혼자 한 말로는 교류가 늘지 않습니다.
-            exchange["social_need_before"] = body.social_need
-            body.on_conversation()
-            exchange["social_need_after"] = body.social_need
         # 다른 작업에서 같은 내용을 다시 쓰는 것은 허용한다. 쉬는 동안의 생각으로
         # 중단된 사용자 작업의 기록이 사라지지는 않게 한다.
         runtime_state.pending_writes = {} if user_message else inherited_writes
 
     # 중단 안내를 발화로 저장하면 다음 대화에서 모델이 스스로 실패를 파악했다고 오인한다.
-    if not completed and (user_message or tool_results):
-        notice = _stopped_task_notice(user_message, stop_reason, tool_results)
+    if not completed and not notice and (user_message or tool_results):
+        notice = _stopped_task_notice(user_message, interrupted_by or stop_reason, tool_results)
+    stop_info = {"interruption": interrupted_by} if stop_reason == "interrupted" else {}
     if report:
         report("finish", {
+            **stop_info,
             "origin": origin, "reason": stop_reason, "calls": reasoning_calls,
-            **exchange,
+            "spoke": bool(response_text) and not is_dream,
             "finish_only_reason": last_decision_limit or None,
             "prompt_tokens": prompt_tokens if prompt_tokens_known else None,
             "generated_tokens": generated_tokens if tokens_known else None,
@@ -1371,52 +1377,147 @@ def _run_reasoning_cycle(
             "remaining_tokens": remaining_tokens,
             "remaining_seconds": round(max(0.0, deadline - time.monotonic()), 2),
         })
-        if not completed and not is_dream and (user_message or tool_results or stop_reason in {"error", "timeout"}):
+        if not completed and not is_dream and (
+            user_message or response_text or tool_results or stop_reason in {"error", "timeout"}
+        ):
             report("stopped", {
-                "reason": stop_reason,
+                "reason": stop_reason, **stop_info,
+                **({"detail": format_issue} if format_issue else {}),
                 "tools": [{"name": item.name, "status": item.status} for item in tool_results],
             })
-        elif response_text and not is_dream:
-            report("baby", response_text)
-        elif user_message and completed:
+        elif user_message and completed and not response_text:
             report("quiet", "이번에는 답하지 않았어요.")
 
     memory_token, memory_arousal, memory_surprise, memory_valence, memory_expectation = memory_emotion
-    # 혼자 실제 도구를 사용해 얻은 관찰도 경험입니다. 순수 회상·꿈은 계속 별도 경로를 따릅니다.
-    if not is_dream and memory_has_observation and (not internal_activity or tool_results) and _should_store_memory(
-        memory_arousal, memory_surprise, user_message, trauma_memory, flashback_memory, response_text,
-        has_observation=bool(tool_results or has_external_observation),
-    ):
+    # 실제 관찰이 있으면 발화 여부와 무관하게 같은 저장 기준을 적용한다.
+    if not is_dream and memory_has_observation and _memory_priority(memory_arousal, memory_surprise)[0]:
         try:
             _store_interaction_memory(
                 hippocampus=hippocampus, emotion_token=memory_token,
                 current_arousal=memory_arousal, valence=memory_valence, surprise=memory_surprise,
                 memory_kind=_classify_memory_kind(memory_valence, memory_arousal, memory_surprise),
                 visual_summary=visual_summary, user_message=user_message,
-                trauma_memory=trauma_memory, flashback_memory=flashback_memory,
                 response_text=response_text, tool_result_text=_tool_results_for_memory(tool_results, salient_tool_index),
                 inner_monologue=inner_monologue, before_prediction=memory_expectation,
                 memory_target=memory_target,
-                next_prediction=expected_emotions if user_message and completed else None,
-                self_directed=internal_activity, self_directed_cue=initial_thought,
+                next_prediction=next_user_prediction,
+                self_directed_cue=cue_text,
                 experience_text=(
                     (f"Emotion refers to {memory_target}. " if tool_results else "")
                     + f"Reported burden: {runtime_state.burden}; "
                     f"Fatigue before this event / before memory storage: "
                     f"{episode_body_before['fatigue']:.3f} -> {body.fatigue:.3f}; "
                     f"Reasoning calls: {reasoning_calls}."
-                    + (f" System stop: {stop_reason}." if notice else "")
+                    + (f" System stop: {interrupted_by or stop_reason}." if not completed else "")
                 ),
             )
         except Exception as error:
             message = f"사건 기억을 저장하지 못했습니다. {error}"
-            print(f"[System / ERROR] {message}")
+            log.exception(message)
             if report:
                 report("error", message)
     recent_saved = save_recent() if user_message else None
     state_saved = save_progress()
-    trace_end(stop_reason, state_saved=state_saved, recent_saved=recent_saved)
+    _remember_activity(
+        runtime_state, steps[-step_limit:] if step_limit else [],
+        ended_by="" if completed else interrupted_by or stop_reason, unspoken=unspoken,
+    )
+    trace_end(stop_reason, **stop_info, state_saved=state_saved, recent_saved=recent_saved)
     return runtime_state
+
+
+def _step_for_prompt(step: dict, *, show_thought: bool, include_lookup_details: bool = False) -> dict:
+    """판단과 그 결과를 함께 읽는다. 과거의 조회를 방금 다시 찾은 기록처럼 보이지 않게 한다."""
+    entry = {}
+    if step.get("spoken"):
+        entry["spoken"] = step["spoken"]
+    if show_thought and step.get("thought"):
+        entry["thought"] = step["thought"]
+    if "tool_result" in step:
+        entry["tool_result"] = ReasoningEngine.experience_for_prompt(step["tool_result"])
+    if lookup := step.get("recall_result"):
+        if include_lookup_details:
+            entry["lookup"] = ReasoningEngine.experience_for_prompt(lookup)
+        elif show_thought:
+            entry["lookup"] = {k: lookup[k] for k in ("query", "status") if k in lookup}
+    return entry
+
+
+def _steps_for_prompt(steps: list[tuple[int, dict]], limit: int, latest_lookup: dict | None) -> list[dict]:
+    # 생각을 가려도 실제 발화와 도구 반환값, 마지막 조회 결과는 각자 발생한 자리에 남긴다.
+    rows = []
+    lookup_index = (latest_lookup or {}).get("requested_at_call")
+    for index, step in steps:
+        show_thought = index > len(steps) - limit
+        entry = _step_for_prompt(
+            step, show_thought=show_thought, include_lookup_details=index == lookup_index,
+        )
+        # 꿈에서만 한 말은 같은 꿈 안에서만 이어진다.
+        if show_thought and step.get("dream_response"):
+            entry["dream_response"] = step["dream_response"]
+        if entry:
+            rows.append({"index": index, "time": step["time"], **entry})
+    return _group_steps(rows)
+
+
+def _group_steps(rows: list[dict]) -> list[dict]:
+    """먼저 기억 범위를 적용한 뒤 연달아 똑같이 보이는 단계만 묶는다. 원본은 건드리지 않는다."""
+    grouped = []
+    previous = None
+    last = 0
+    for row in rows:
+        index = row["index"]
+        content = {k: v for k, v in row.items() if k not in {"index", "time"}}
+        if index == last + 1 and content == previous:
+            grouped[-1]["end_index"] = index
+            grouped[-1]["end_time"] = row["time"]
+        else:
+            grouped.append(row.copy())
+        previous, last = content, index
+    return grouped
+
+
+def _remember_activity(
+    state: RuntimeState, steps: list[tuple[int, dict]], *, ended_by: str, unspoken: str,
+) -> None:
+    """중간 과정과 끝난 사정을 함께 남긴다. 중단한 일을 별도 목표로 등록하지 않는다."""
+    ended = time.monotonic()
+    for index, step in steps:
+        entry = {}
+        # 최근 문답과 직전 판단에서 이미 읽을 수 있는 내용은 반복하지 않는다.
+        if not (step is state.last_experience and step["origin"] == "user"):
+            entry = _step_for_prompt(step, show_thought=True)
+            if step["origin"] == "user":
+                entry.pop("spoken", None)
+        if step is steps[-1][1]:
+            if ended_by:
+                entry["ended_by"] = ended_by
+            if unspoken:
+                entry["unsent_draft"] = excerpt(unspoken, STEP_THOUGHT_CHARS)
+        if entry:
+            entry.update(time=step["time"], origin=step["origin"], index=index)
+        # 문답에 이미 나온 단계도 한 칸을 쓴다. 짧은 문답이 이어져도 옛 초안은 밀려난다.
+        state.recent_activity.append((ended, entry))
+
+
+def _recent_activity_context(
+    state: RuntimeState, now: float, cue: str, *, limit: int, seconds: int, pending_tool: dict,
+) -> list[dict]:
+    """매 호출 직전, 이번 작업의 판단이 차지하고 남은 자리만 이전 활동에 쓴다."""
+    earlier = state.recent_activity
+    while earlier and (len(earlier) > limit or (seconds and now - earlier[0][0] >= seconds)):
+        earlier.popleft()
+    if not earlier:
+        return []
+    rows = [entry for _, entry in earlier]
+    last = dict(rows.pop())
+    if cue and last.get("thought") == excerpt(cue, STEP_THOUGHT_CHARS):
+        del last["thought"]
+    if pending_tool and last.get("tool_result") == ReasoningEngine.experience_for_prompt(pending_tool):
+        del last["tool_result"]
+    if last.keys() - {"time", "origin", "index"}:
+        rows.append(last)
+    return _group_steps([row for row in rows if row])
 
 
 def _merge_recalled_memories(
@@ -1498,7 +1599,7 @@ def _retain_dream_on_waking(state: RuntimeState, hippocampus: MemoryManager) -> 
         )
     except Exception as error:
         # 기상 때 이미 큐에서 꺼낸 질문이 있을 수 있다. 꿈 보존 실패로 그 질문을 잃지 않는다.
-        print(f"[System / ERROR] Dream retention skipped: {error}")
+        log.exception("꿈 기록 실패")
         return
     dream["retained"] = True
 
@@ -1531,16 +1632,18 @@ def _handle_command(
         return True
     if normalized_message in {"/status", "/상태"}:
         body = runtime_state.body_state
+        settings = experiment.DEFAULTS | runtime_state.settings
+        preference = settings["CONTACT_PREFERENCE"]
+        hidden = "" if settings["CONTACT_PREFERENCE_IN_PROMPT"] else " (추론에서 가림)"
+        last = f"마지막 응답 · {runtime_state.last_response or '없음'}"
         if runtime_state.last_notice:
-            last = f"처리 안내 · {runtime_state.last_notice}"
-        else:
-            last = f"마지막 응답 · {runtime_state.last_response or '없음'}"
+            last += f"\n처리 안내 · {runtime_state.last_notice}"
         show(
             f"{'잠든 중' if body.asleep else '깨어 있음'} · 화면 관찰 {'켬' if eye.enabled else '끔'}\n"
             f"추론 모델 · {runtime_state.model_info}\n"
             f"피로 {body.fatigue:.2f} · 각성 {body.arousal:.2f} · 생각할 여력 {body.thought_readiness:.2f}\n"
             f"수면 압력 {body.sleep_pressure:+.2f} · 정서 각성 {emotion_net.arousal:.2f} · "
-            f"유쾌도 {emotion_net.valence:.2f} · 기분 {emotion_net.mood:.2f} · 교류 필요도 {body.social_need:.3f}\n"
+            f"유쾌도 {emotion_net.valence:.2f} · 기분 {emotion_net.mood:.2f} · 교류 선호도 {preference}{hidden}\n"
             f"{last}",
         )
         return True
@@ -1621,7 +1724,6 @@ def _set_sleep_state(runtime_state: RuntimeState, *, asleep: bool, source: str) 
     body = runtime_state.body_state
     if body.asleep == asleep and (not asleep or body.sleep_source == source):
         return False
-    body.update_social_need(time.monotonic())
     if asleep:
         body.mark_sleeping(source)
     else:
@@ -1736,8 +1838,6 @@ def _store_interaction_memory(
     memory_kind: str,
     visual_summary: str,
     user_message: str,
-    trauma_memory: str,
-    flashback_memory: str,
     response_text: str,
     tool_result_text: str,
     inner_monologue: str,
@@ -1745,12 +1845,11 @@ def _store_interaction_memory(
     memory_target: str,
     next_prediction: dict[str, float] | None,
     experience_text: str = "",
-    self_directed: bool = False,
     self_directed_cue: str = "",
 ) -> None:
     event_tag = "[TRAUMA]" if memory_kind == "threat" else "[EPISODE]"
-    context_text = user_message if user_message else (trauma_memory or flashback_memory or "Silence")
-    if self_directed:
+    context_text = user_message or "Silence"
+    if not (user_message or visual_summary):
         # 새 경험은 실제 행동의 결과입니다. 떠올린 과거 사건 전문을 다시 저장하지 않습니다.
         context_text = "Self-directed action; previous thought or recall, not a new message"
         if self_directed_cue:
@@ -1790,6 +1889,18 @@ def _store_interaction_memory(
     )
 
 
+def _saved_experience(step: dict) -> dict:
+    # 대화 밖에서는 실제로 실행했지만 아직 읽지 못한 반환값만 재시작에 필요하다.
+    if step.get("model_read") is False and step.get("tool_result", {}).get("status") == "blocked":
+        return {}
+    if step.get("origin") in {"dream", "recall", "thought", "observation"}:
+        if step.get("model_read") is not False:
+            return {}
+        return {k: step[k] for k in ("origin", "kind", "time", "model_read", "tool_result") if k in step}
+    # 사용자에게 전한 말은 최근 문답에서만 다시 읽는다. 제외한 문답이 되살아나지 않게 한다.
+    return {k: v for k, v in step.items() if k != "spoken"}
+
+
 def _runtime_payload(eye: VisualObserver, emotion_net: EmotionEngine, state: RuntimeState) -> dict[str, Any]:
     return {
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1814,7 +1925,7 @@ def _runtime_payload(eye: VisualObserver, emotion_net: EmotionEngine, state: Run
         "last_activity": state.last_activity,
         "last_inner_event": state.last_inner_event,
         "burden": state.burden,
-        "last_experience": state.last_experience,
+        "last_experience": _saved_experience(state.last_experience),
         "pending_writes": state.pending_writes,
         "settings": state.settings,
         "setting_log": state.setting_log,
@@ -1825,7 +1936,8 @@ def _write_runtime_state(eye: VisualObserver, emotion_net: EmotionEngine, state:
     payload = _runtime_payload(eye, emotion_net, state)
     temp_path = RUNTIME_STATE_PATH.with_suffix(".tmp")
     with temp_path.open("w", encoding="utf-8") as file:
-        json.dump(payload, file, ensure_ascii=False, indent=2)
+        # 직전 꿈·회상은 화면과 기상 시점에만 쓴다. 실행을 넘겨 복구할 결과는 last_experience에 있다.
+        json.dump({k: v for k, v in payload.items() if k != "last_inner_event"}, file, ensure_ascii=False, indent=2)
     replace_state_file(temp_path, RUNTIME_STATE_PATH)
     return payload
 
@@ -1844,11 +1956,17 @@ def _append_recent_context(
     baby_response: str,
     inner_monologue: str,
     notice: str = "",
+    previous_turns: list[dict[str, str]] | None = None,
+    input_time: str = "",
+    reply_time: str = "",
+    reply_end: str = "",
 ) -> None:
-    turns = _load_recent_context()
+    turns = _load_recent_context() if previous_turns is None else previous_turns.copy()
     turns.append(
         {
-            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "time": input_time or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "reply_time": reply_time,
+            "reply_end": reply_end,
             "dad": excerpt(remove_forbidden_han(dad_message), RECENT_CONTEXT_FIELD_CHARS),
             "baby": excerpt(remove_forbidden_han(baby_response), RECENT_CONTEXT_FIELD_CHARS),
             "notice": excerpt(remove_forbidden_han(notice), RECENT_CONTEXT_FIELD_CHARS),
@@ -1871,31 +1989,21 @@ def _format_recent_context(
         if turn.get("notice") and not turn.get("dad"):
             lines.append(f"- [{turn.get('time', '')}] System notice: {turn['notice']}")
             continue
-        reply = f"System notice: {turn['notice']}" if turn.get("notice") else f"Baby: {turn.get('baby', '')}"
+        # 대화에는 중단 사유만 보낸다. 화면용 결과 목록은 실제 단계·미확인 결과와 중복된다.
+        notice = turn.get("notice", "").partition("\n")[0]
+        reply = f"Baby: {turn.get('baby', '')}" if turn.get("baby") or not notice else ""
+        if reply and (stamp := turn.get("reply_time")):
+            if turn.get("reply_end") and turn["reply_end"] != stamp:
+                stamp += " – " + turn["reply_end"]
+            reply = f"[{stamp}] {reply}"
+        if notice:
+            reply += (" | " if reply else "") + f"System notice: {notice}"
         thought = turn.get("thought", "").strip()
         # 별개의 과거 사건에서 같은 생각을 했다는 기록까지 지우지 않습니다.
         repeated = index == len(window) - 1 and thought in excluded
         note = f" | Thought: {thought}" if thought and not repeated and thought != turn.get("baby", "").strip() else ""
         lines.append(f"- [{turn.get('time', '')}] User: {turn.get('dad', '')} | {reply}{note}")
     return "\n".join(lines) or "No recent conversation."
-
-
-def _should_store_memory(
-    current_arousal: float,
-    surprise: float,
-    user_message: str,
-    trauma_memory: str,
-    flashback_memory: str,
-    response_text: str,
-    *,
-    has_observation: bool = False,
-) -> bool:
-    if (not response_text or response_text.strip().upper() == "N/A") and not has_observation:
-        return False
-    has_meaningful_context = bool(user_message or trauma_memory or flashback_memory or has_observation)
-    if not has_meaningful_context:
-        return False
-    return _memory_priority(current_arousal, surprise)[0]
 
 
 def _classify_memory_kind(valence: float, arousal: float, surprise: float) -> str:
@@ -2059,19 +2167,42 @@ def _body_snapshot(body: BodyState) -> dict[str, Any]:
         "fatigue": round(body.fatigue, 4),
         "arousal": round(body.arousal, 4),
         "thought_readiness": round(body.thought_readiness, 4),
-        "social_need": round(body.social_need, 4),
         "asleep": body.asleep,
     }
+
+
+def _write_summary(name: str, args: Any) -> str:
+    if name in NOTE_WRITES:
+        label = _get_tool_arg(args, "id") or "new"
+    else:
+        label = _fact_args(args)[0] if name == "write_fact" else _diary_args(args)[0]
+    return f"{name} ({label[:120]})"
+
+
+def _missing_write_receipts(
+    writes: dict[str, str], pending_tool: dict, activity: list[dict], limit: int,
+) -> list[str]:
+    receipts = list(writes.values())
+    for result in [pending_tool, *(row["tool_result"] for row in activity if "tool_result" in row)]:
+        if result.get("name") not in WRITE_TOOLS or result.get("status") not in {"success", "completed", "unknown"}:
+            continue
+        status = "success" if result["status"] == "completed" else result["status"]
+        receipt = f"{_write_summary(result['name'], result.get('args'))}: {status}"
+        if receipt in receipts:
+            receipts.remove(receipt)
+    # 중단이 거듭돼도 한 작업 분량까지만 보여 준다. 중복 실행 검사는 전체 기록을 쓴다.
+    return [
+        item.removesuffix(": success") + ": completed" if item.endswith(": success") else item
+        for item in receipts[-limit:]
+    ]
+
 
 def _write_request_key(tool_name: str, tool_args: Any, notepad: FactNotepad) -> str:
     """현재 작업에서 실제로 같은 쓰기가 되는 별칭·정규화까지 비교합니다."""
     canonical_args = tool_args
     if tool_name == "write_fact":
-        key, value = _fact_args(tool_args)
-        canonical_args = {
-            "key": notepad.key_for_write(key),
-            "value": FactNotepad._clean_fact_text(value),
-        }
+        key, value = _fact_target(tool_args, notepad)
+        canonical_args = {"key": key, "value": value}
     elif tool_name == "write_diary_file":
         title, content = _diary_text(*_diary_args(tool_args))
         canonical_args = {"title": title, "content": content}
@@ -2079,6 +2210,21 @@ def _write_request_key(tool_name: str, tool_args: Any, notepad: FactNotepad) -> 
         canonical_args = note_changes(tool_name, tool_args)
     canonical = json.dumps([tool_name, canonical_args], sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _edit_changes_value(name: str, args: Any, notepad: FactNotepad) -> bool:
+    """이미 성공한 수정이라도 그 뒤 값이 바뀌었다면 되돌릴 수 있다. 글 추가·폐기는 계속 보호한다."""
+    if name == "write_fact":
+        key, value = _fact_target(args, notepad)
+        return notepad.facts.get(key) != value
+    if name == "write_note" and "id" in args:
+        return not note_edit_matches(args)
+    return False
+
+
+def _fact_target(tool_args: Any, notepad: FactNotepad) -> tuple[str, str]:
+    key, value = _fact_args(tool_args)
+    return notepad.key_for_write(key), FactNotepad._clean_fact_text(value)
 
 def _fact_args(tool_args: Any) -> tuple[str, str]:
     if isinstance(tool_args, dict):
@@ -2169,6 +2315,9 @@ def _stopped_task_notice(user_message: str, reason: str, results: list[ToolResul
     """후속 추론이 끝나지 않아도 실행 전 약속 대신 확인된 결과를 남깁니다."""
     english = _prefers_english_text(user_message)
     reasons = {
+        "input": ("A new message arrived during this task.", "작업 중에 새 말이 들어왔어요."),
+        "cancel": ("Stopped by the user.", "중단 요청으로 작업을 멈췄어요."),
+        "command": ("A command arrived.", "명령이 들어와 작업을 멈췄어요."),
         "interrupted": ("Task stopped.", "작업을 멈췄어요."),
         "budget": ("Task limit reached.", "이번 작업의 실행 한도에 도달했어요."),
         "time_limit": ("Task time limit reached.", "이번 작업의 시간 한도에 도달했어요."),
@@ -2184,10 +2333,20 @@ def _stopped_task_notice(user_message: str, reason: str, results: list[ToolResul
         "truncated": ("Model response cut short.", "모델의 응답이 중간에 끊겼어요."),
     }
     messages = [reasons.get(reason, reasons["error"])[0 if english else 1]]
-    status_labels = {"success": "성공", "error": "실패", "blocked": "미실행", "unknown": "저장 여부를 확인할 수 없음"}
-    for item in results:
-        status = item.status if english else status_labels[item.status]
-        messages.append(f"[{status}] {item.name}: {item.result_summary()}")
+    status_labels = {"success": "실행 완료", "error": "실행 오류", "blocked": "미실행", "unknown": "저장 여부를 확인할 수 없음"}
+    for item, group in groupby(results):
+        times = sum(1 for _ in group)
+        status = "completed" if item.status == "success" else item.status
+        if not english:
+            status = status_labels[item.status]
+        if times > 1:
+            status += f" × {times}" if english else f" {times}회"
+        label = item.name
+        if item.name == "calculate_math" and item.status != "blocked":
+            expression = _get_tool_arg(item.args, "expression")
+            if expression:
+                label = expression
+        messages.append(f"[{status}] {label} → {item.result_summary()}")
     return "\n".join(messages)
 
 def _tool_results_for_memory(results: list[ToolResult], salient_index: int | None = None) -> str:
@@ -2199,14 +2358,16 @@ def _tool_results_for_memory(results: list[ToolResult], salient_index: int | Non
     for index in indices:
         item = results[index]
         # 메모 본문과 검색어 속 추측은 활동 기록에서만 확인한다.
-        args = "" if item.name in NOTE_WRITES or item.name in {"write_diary_file", "search_notes"} else json.dumps(
+        omit_args = item.status == "blocked" or item.name in NOTE_WRITES or item.name in {"write_diary_file", "search_notes"}
+        args = "" if omit_args else json.dumps(
             item.args, ensure_ascii=False, sort_keys=True,
         )
         request = remove_forbidden_han(item.name)[:80]
         if args:
             request += f"({excerpt(remove_forbidden_han(args), 120)})"
         result = excerpt(remove_forbidden_han(item.result_summary()), 400)
-        parts.append(f" | [TOOL {item.status.upper()} #{index + 1}] {request}: {result}")
+        status = "COMPLETED" if item.status == "success" else item.status.upper()
+        parts.append(f" | [TOOL {status} #{index + 1}] {request}: {result}")
     return "".join(parts)
 
 def _memory_priority(arousal: float, surprise: float) -> tuple[bool, float]:

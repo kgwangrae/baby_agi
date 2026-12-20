@@ -15,6 +15,7 @@ class RestScheduler:
     # 초 단위의 초기 실험값. 인간의 수면 주기를 그대로 옮긴 값은 아니다.
     SLEEP_SPEED = DEFAULTS["SLEEP_SPEED"]
     THOUGHT_INTERVAL = DEFAULTS["THOUGHT_INTERVAL"]
+    DREAM_INTERVAL = DEFAULTS["DREAM_INTERVAL"]
     DIGEST_INTERVAL = DEFAULTS["DIGEST_INTERVAL"]
     COLD_REVIEW_INTERVAL = DEFAULTS["COLD_REVIEW_INTERVAL"]  # 낮은 빈도의 장기기억 재활성화 기회(0이면 중단).
     MEMORY_PRESSURE_SCALE = 7  # 압축 한 묶음만큼 쌓이면 최대 발생률의 절반
@@ -42,7 +43,8 @@ class RestScheduler:
         self.last_pending_count = pending
         memory_pressure = pending / (pending + self.MEMORY_PRESSURE_SCALE)
         memory_rate = memory_pressure / self.DIGEST_INTERVAL if now >= self.digest_retry_at else 0.0
-        thought_rate = body.thought_readiness / self.THOUGHT_INTERVAL
+        interval = self.DREAM_INTERVAL if body.asleep else self.THOUGHT_INTERVAL
+        thought_rate = body.thought_readiness / interval
         cold_rate = (
             1.0 / self.COLD_REVIEW_INTERVAL
             if pending_cold > 0 and self.COLD_REVIEW_INTERVAL > 0 and now >= self.cold_retry_at else 0.0

@@ -14,6 +14,7 @@ class Field(NamedTuple):
     minimum: float
     maximum: float
     hint: str
+    toggle: bool = False
 
 
 GROUPS = {
@@ -33,30 +34,43 @@ GROUPS = {
     },
     "사고와 피로": {
         "THOUGHT_INTERVAL": Field(
-            "rest", "자율 사고 기준 간격(초)", 240.0, 30, 3600,
-            "짧을수록 생각이나 꿈이 시작될 확률이 커집니다. 사고 여력이 최대이고 기억 정리가 없을 때 기본값이면 15초에 약 6%입니다.",
+            "rest", "깨어 있을 때 자율 사고 기준 간격(초)", 120.0, 30, 3600,
+            "기본값에서 생각할 여력이 최대이고 기억 정리가 없으면 15초에 약 12%의 확률로 기회가 생깁니다. "
+            "화면 관찰을 켜면 간격이 짧을수록 화면을 더 자주 읽습니다.",
         ),
-        "REPETITION_IN_PROMPT": Field(
-            "reasoning", "같은 생각을 연달아 한 횟수 전달", 1, 0, 1,
-            "꿈이나 자발적 사고에서 같은 속생각이 두 번 이상 이어지면 다음 추론에 횟수를 알려 줍니다. 0이면 활동에만 기록합니다.",
+        "DREAM_INTERVAL": Field(
+            "rest", "꿈 기준 간격(초)", 240.0, 30, 3600,
+            "잠든 동안 같은 방식으로 꿈을 꿀 기회를 정합니다. 꿈에서 추론하는 동안에는 피로가 쌓여 기상이 늦어질 수 있습니다.",
         ),
         "REASONING_FATIGUE_COST": Field(
             "body", "추론 한 번의 피로 비용", 0.005, 0, 0.1,
             "꿈과 실패한 호출에도 듭니다.",
         ),
     },
-    "교류 필요도": {
-        "SOCIAL_NEED_HALF_LIFE": Field(
-            "body", "교류 필요도가 0에서 0.5로 오르는 시간(초)", 7200.0, 1, 86400,
-            "깨어 있는 동안 문답 없이 이만큼 더 지나면 0.5에서 0.75로 오릅니다. 혼자 작업한 시간도 포함합니다.",
+    "교류 선호도": {
+        "CONTACT_PREFERENCE": Field(
+            "reasoning", "교류 선호도", -0.2, -1, 1,
+            "−1은 혼자 있기를, +1은 교류를 선호하는 기질입니다. 0은 중립입니다. 시간이나 대화 횟수에 따라 변하지 않습니다.",
         ),
-        "SOCIAL_RELIEF_FRACTION": Field(
-            "body", "문답 한 번에 교류 필요도가 줄어드는 비율", 0.5, 0, 1,
-            "깨어 있을 때 사용자의 말에 답한 경우만 셉니다. 0.5이면 필요도가 0.8에서 0.4로 줄어듭니다.",
+        "CONTACT_PREFERENCE_IN_PROMPT": Field(
+            "reasoning", "추론에 교류 선호도 전달", 1, 0, 1,
+            "끄면 값과 척도를 모두 뺍니다. 활동 기록에서는 설정값을 확인할 수 있습니다.",
+            toggle=True,
         ),
-        "SOCIAL_NEED_IN_PROMPT": Field(
-            "body", "추론에 교류 필요도 전달", 1, 0, 1,
-            "1이면 현재 수치를 알려 줍니다. 0으로 가려도 필요도는 계속 변하고 기록됩니다.",
+        "CHAT_PRESENCE_IN_PROMPT": Field(
+            "reasoning", "추론에 대화창 상태 전달", 1, 0, 1,
+            "화면 관찰을 꺼도 깨어 있을 때 대화창 활성 여부와 최근 입력 여부를 알립니다. 작성 중인 글은 이 신호에 포함되지 않습니다.",
+            toggle=True,
+        ),
+    },
+    "최근 생각": {
+        "RECENT_STEP_LIMIT": Field(
+            "reasoning", "참고할 판단 수", 8, 0, 24,
+            "이번 작업의 앞선 생각과 이전 활동이 함께 쓰는 자리입니다. 0이면 둘 다 뺍니다. 최근 대화와 현재 입력, 첫 판단의 단서, 이미 한 말과 실행 결과는 남습니다.",
+        ),
+        "RECENT_ACTIVITY_SECONDS": Field(
+            "reasoning", "이전 활동을 참고할 시간(초)", 300, 0, 3600,
+            "활동을 마친 때부터 잽니다. 0이면 시간이 지나도 새 판단에 밀릴 때까지 남습니다. 수면 배속을 적용합니다.",
         ),
     },
     "한 작업의 추론 한도": {
@@ -79,11 +93,11 @@ GROUPS = {
             "0은 Ollama 설정을 따릅니다. 직접 비교할 때는 2048~32768을 입력하세요. 입력과 생성이 함께 쓰는 공간이며, 크게 잡으면 메모리가 더 필요합니다.",
         ),
         "REQ_TIMEOUT": Field(
-            "reasoning", "추론 응답 대기(초)", 35.0, 5, 300,
-            "모델 적재와 입력 처리도 포함합니다. 작업에 남은 시간과 이 값 중 짧은 쪽을 적용합니다.",
+            "reasoning", "추론 응답 대기(초)", 300.0, 5, 600,
+            "모델 적재와 입력 처리도 포함합니다. 작업에 남은 시간이 더 짧으면 그만큼만 기다립니다. 5분을 넘기려면 작업 시간도 늘리세요.",
         ),
         "COMPRESS_TIMEOUT": Field(
-            "reasoning", "기억 정리 응답 대기(초)", 15.0, 5, 300,
+            "reasoning", "기억 정리 응답 대기(초)", 300.0, 5, 600,
             "정리와 재정리의 모델 응답을 기다립니다. 시간이나 생성 한도에 걸리면 원래 기억을 유지합니다.",
         ),
     },
@@ -135,7 +149,7 @@ GROUPS = {
     },
     "정서 학습": {
         "LEARNING_THRESHOLD": Field(
-            "emotion", "정서 기억을 갱신할 오차 기준", 0.3, 0, 1,
+            "emotion", "정서 기억을 갱신할 오차 기준", 0.18, 0, 1,
             "말이나 도구 결과에 대한 예측 오차가 이 값을 넘어야 기록합니다. 낮추면 작은 차이도 남습니다. 속생각만으로 정서 기억을 갱신하지 않습니다.",
         ),
         "SURPRISE_ENCODING_GAIN": Field(
@@ -157,13 +171,35 @@ GROUPS = {
 DEFAULTS = {key: field.default for fields in GROUPS.values() for key, field in fields.items()}
 
 
+def saved_settings(values: Any) -> dict:
+    """저장된 실험·백업을 읽을 때만 폐지한 설정을 제외한다. 변경 이력은 보존한다."""
+    if not isinstance(values, dict):
+        raise ValueError("저장된 실험 설정의 형식이 올바르지 않습니다.")
+    retired = {"REPETITION_IN_PROMPT", "SOCIAL_NEED_HALF_LIFE", "SOCIAL_RELIEF_FRACTION"}
+    settings = {k: v for k, v in values.items() if k not in retired}
+    # 기존 실험에서 교류 단서를 가렸다면 재시작해도 그대로 가린다.
+    if "SOCIAL_NEED_IN_PROMPT" in settings:
+        settings.setdefault("CONTACT_PREFERENCE_IN_PROMPT", settings.pop("SOCIAL_NEED_IN_PROMPT"))
+    return settings
+
+
 def saved_conditions(values: dict) -> list[str]:
     if not isinstance(values, dict):
         return []
-    return [
-        f"수면 {values[key]}배속" if key == "SLEEP_SPEED" else f"{field.label} {values[key]}"
-        for fields in GROUPS.values() for key, field in fields.items() if key in values
-    ]
+    conditions = []
+    for fields in GROUPS.values():
+        for key, field in fields.items():
+            if key not in values:
+                continue
+            value = values[key]
+            if field.toggle:
+                value = "켜짐" if value else "꺼짐"
+            elif key == "CONTACT_PREFERENCE" and type(value) in (int, float):
+                direction = f"{value} 혼자" if value < 0 else f"+{value} 교류" if value > 0 else "0 중립"
+                conditions.append(f"교류 선호도 {direction}")
+                continue
+            conditions.append(f"수면 {value}배속" if key == "SLEEP_SPEED" else f"{field.label} {value}")
+    return conditions
 
 
 def controls(body, emotion, memory, rest, reasoning) -> tuple[dict, dict]:
@@ -173,7 +209,8 @@ def controls(body, emotion, memory, rest, reasoning) -> tuple[dict, dict]:
         for key, field in fields.items():
             owners[key] = objects[field.owner]
             specs[key] = dict(group=group, label=field.label, min=field.minimum, max=field.maximum,
-                              hint=field.hint, integer=type(field.default) is int, default=field.default)
+                              hint=field.hint, integer=type(field.default) is int, default=field.default,
+                              toggle=field.toggle)
     # 0은 모델의 기본 문맥을 쓰는 값이며, 직접 지정하는 범위와 구분한다.
     specs["NUM_CTX"]["min_nonzero"] = 2048
     mode = embedding_mode(emotion=True)

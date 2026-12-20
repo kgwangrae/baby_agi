@@ -37,6 +37,8 @@ def load_recent_context(file_path: Path = RECENT_CONTEXT_PATH) -> list[dict[str,
         cleaned_turns.append(
             {
                 "time": str(item.get("time", ""))[:40],
+                "reply_time": str(item.get("reply_time", ""))[:19],
+                "reply_end": str(item.get("reply_end", ""))[:19],
                 "dad": excerpt(remove_forbidden_han(str(item.get("dad", ""))), RECENT_CONTEXT_FIELD_CHARS),
                 "baby": excerpt(remove_forbidden_han(str(item.get("baby", ""))), RECENT_CONTEXT_FIELD_CHARS),
                 "notice": excerpt(remove_forbidden_han(str(item.get("notice", ""))), RECENT_CONTEXT_FIELD_CHARS),
@@ -68,11 +70,16 @@ class InputQueue:
 
     def __init__(self) -> None:
         self._condition = threading.Condition()
-        self._messages: list[str] = []
+        self._messages: list[tuple[str, str]] = []
+        self.input_time = ""
         self._closed = False
 
     def requested_settings(self) -> dict | None:
         return None
+
+    def chat_presence(self) -> str:
+        """메시지와 별개로, 대화창에서 최근 확인한 상태만 돌려준다."""
+        return ""
 
     def requested_model(self) -> dict[str, str] | None:
         """작업 사이에 적용할 화면 관찰 상태별 로컬 모델명. 빈 문자열은 원래 선택 기준이다."""
@@ -87,7 +94,8 @@ class InputQueue:
             self._condition.notify_all()
 
     def _take_message(self) -> str:
-        return self._messages.pop(0)
+        message, self.input_time = self._messages.pop(0)
+        return message
 
     @property
     def closed(self) -> bool:
@@ -107,15 +115,18 @@ class InputQueue:
         """새 메시지와 구분해 현재 작업만 중단하는 명시적 요청이다."""
         return False
 
-    def has_pending_input(self) -> bool:
-        """새 사용자 입력을 소비하지 않고 확인한다."""
+    def interruption(self, *, autonomous: bool) -> str:
+        """대기열을 소비하지 않고, 같은 시점에 확인한 중단 사유 하나를 돌려준다."""
         with self._condition:
-            return bool(self._messages)
+            if self.cancellation_requested():
+                return "cancel"
+            if self._messages:
+                # 화면 명령은 다음 판단에 들어가는 대화가 아니다.
+                return "command" if self._messages[0][0].startswith("/") else "input"
+            return "closed" if autonomous and self._closed else ""
 
     def should_interrupt_idle(self) -> bool:
-        """새 입력이 있거나 입력이 종료되면 자율 작업을 시작하지 않는다."""
-        with self._condition:
-            return bool(self._messages) or self._closed
+        return bool(self.interruption(autonomous=True))
 
     def wait(self, timeout: float) -> bool:
         with self._condition:

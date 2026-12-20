@@ -32,7 +32,7 @@ class LoadingIntegrationTests(unittest.TestCase):
                 engine.db.query.side_effect = failure if isinstance(failure, Exception) else None
                 engine.db.query.return_value = failure
                 with self.assertRaises((OSError, ValueError)):
-                    engine.evaluate("", "입력", "", False, dict(JOY=1, SAD=0, ANG=0))
+                    engine.evaluate("", "입력", "", dict(JOY=1, SAD=0, ANG=0))
                 engine.db.upsert.assert_not_called()
 
     def test_report_distinguishes_missing_prediction_from_a_write_of_zero(self):
@@ -48,12 +48,12 @@ class LoadingIntegrationTests(unittest.TestCase):
         engine.LEARNING_THRESHOLD = 0
         engine.SURPRISE_ENCODING_GAIN = 0
         report = {}
-        engine.evaluate("", "입력", "", False, None, assessment=report)
+        engine.evaluate("", "입력", "", None, assessment=report)
         self.assertIsNone(report["error"])
         self.assertEqual(report["sources"], [dict(id="seed_1", share=1, valence=0, excerpt="단서")])
         self.assertIsNone(report["stored"])
         engine.db.upsert.assert_not_called()
-        engine.evaluate("", "입력", "", False, dict(JOY=1, SAD=0, ANG=0), assessment=report)
+        engine.evaluate("", "입력", "", dict(JOY=1, SAD=0, ANG=0), assessment=report)
         engine.db.upsert.assert_called_once()
         self.assertEqual(report["stored"], 0)
 
@@ -61,7 +61,7 @@ class LoadingIntegrationTests(unittest.TestCase):
         before = dict(valence=engine.valence, arousal=engine.arousal, mood=engine.mood)
         engine.db.upsert.reset_mock()
         queries = engine.db.query.call_count
-        engine.evaluate("", "", "생각", False, dict(JOY=1, SAD=0, ANG=0),
+        engine.evaluate("", "", "생각", dict(JOY=1, SAD=0, ANG=0),
                         allow_learning=False, assessment=report)
         self.assertEqual(report["before"], before)
         self.assertEqual(report["after"]["valence"], engine.valence)
@@ -74,7 +74,7 @@ class LoadingIntegrationTests(unittest.TestCase):
         # 평가할 입력이 없으면 예측이 있어도 오차·검색 근거를 만든 것처럼 기록하지 않는다.
         queries = engine.db.query.call_count
         for allow_learning in (True, False):
-            engine.evaluate("", "", "", False, dict(JOY=1, SAD=0, ANG=0),
+            engine.evaluate("", "", "", dict(JOY=1, SAD=0, ANG=0),
                             allow_learning=allow_learning, assessment=report)
             self.assertEqual(report["learning_reason"], "no_input")
             self.assertIsNone(report["error"])
@@ -92,13 +92,13 @@ class LoadingIntegrationTests(unittest.TestCase):
         engine.db.query.return_value = {"distances": [[0]], "metadatas": [[{"valence": 0}]]}
         engine.LEARNING_THRESHOLD = 0
         inputs = dict(visual_summary="화면", user_message="교정", internal_thought="생각",
-                      is_silence=False, expected_emotions=dict(JOY=1, SAD=0, ANG=0),
+                      expected_emotions=dict(JOY=1, SAD=0, ANG=0),
                       retrieved_memory_context="과거 대화")
         with patch.dict(os.environ, AGI_EMOTION_VIEW="compact"):
-            engine.peek_evaluate(**inputs)
+            engine.evaluate(allow_learning=False, **inputs)
             self.assertIn("과거 대화", engine.encoder.encode.call_args.args[0])
         with patch.dict(os.environ, AGI_EMOTION_VIEW="without_retrieved"):
-            engine.peek_evaluate(**inputs)
+            engine.evaluate(allow_learning=False, **inputs)
             preview = engine.encoder.encode.call_args.args[0]
             report = {}
             engine.evaluate(**inputs, assessment=report)
@@ -110,7 +110,7 @@ class LoadingIntegrationTests(unittest.TestCase):
             self.assertNotIn("과거 대화", preview)
             for cue in ("화면", "교정", "생각"):
                 self.assertIn(cue, preview)
-            engine.peek_evaluate(**{**inputs, "user_message": ""})
+            engine.evaluate(allow_learning=False, **{**inputs, "user_message": ""})
             self.assertIn("과거 대화", engine.encoder.encode.call_args.args[0])
 
         with patch.dict(os.environ, AGI_EMBEDDING_VIEW="raw"):
@@ -119,7 +119,7 @@ class LoadingIntegrationTests(unittest.TestCase):
             self.assertEqual(emotion.embedding_mode(), "raw")
             engine.CURRENT_VIEW_WEIGHT = 0.2
             engine.encoder.encode.return_value.tolist.return_value = [[5., 0.], [0., 5.]]
-            engine.peek_evaluate(**inputs)
+            engine.evaluate(allow_learning=False, **inputs)
             current, together = engine.encoder.encode.call_args.args[0]
             self.assertEqual(current, preview)
             self.assertIn("과거 대화", together)
@@ -146,7 +146,7 @@ class LoadingIntegrationTests(unittest.TestCase):
                 engine.CURRENT_VIEW_WEIGHT = weight
                 engine.encoder.encode.reset_mock()
                 engine.encoder.encode.return_value.tolist.return_value = [1., 0.]
-                engine.peek_evaluate(**inputs)
+                engine.evaluate(allow_learning=False, **inputs)
                 engine.encoder.encode.assert_called_once()
                 chosen = engine.encoder.encode.call_args.args[0]
                 self.assertIsInstance(chosen, str)
@@ -302,7 +302,7 @@ class LoadingIntegrationTests(unittest.TestCase):
             "metadatas": [{"source": "experience"}, {"source": "dream"}, {}],
         }
         manager.trace = Mock()
-        seed, ids = manager.sample_dream_seed()
+        seed, ids = manager.sample_recall_seed()
         self.assertEqual(ids, ["mem_real"])
         self.assertIn("실제 동물원", seed)
         manager.hot_storage.get.assert_called_once()
@@ -341,7 +341,7 @@ class LoadingIntegrationTests(unittest.TestCase):
                     operation = manager.encoder.encode if failure == "embedding" else getattr(manager.hot_storage, failure)
                     operation.side_effect = OSError("read failed")
                 manager.trace = Mock()
-                seed, ids = manager.sample_dream_seed("동물원")
+                seed, ids = manager.sample_recall_seed("동물원")
                 report = manager.trace.call_args.args[1]
                 reports[label] = (seed, ids, report)
                 self.assertEqual(len(report["errors"]), int(bool(failure)))
@@ -414,13 +414,19 @@ class LoadingIntegrationTests(unittest.TestCase):
                 manager.cold_storage = Mock()
                 manager.hot_storage = Mock()
                 manager.cold_storage.upsert.side_effect = finish("store", None)
-                moved = manager._archive_hot_memories(candidates, cortex, should_interrupt=lambda: interrupted)
+                digest = {}
+                moved = manager._archive_hot_memories(
+                    candidates, cortex, should_interrupt=lambda: interrupted, digest=digest,
+                )
                 self.assertTrue(interrupted)
                 if stage == "store":
                     self.assertEqual(moved, 2)
+                    self.assertEqual(digest["source_ids"], ["a", "b"])
+                    self.assertIn("summary", digest["archive_excerpt"])
                     manager.hot_storage.delete.assert_called_once_with(ids=["a", "b"])
                 else:
                     self.assertEqual(moved, 0)
+                    self.assertNotIn("id", digest)
                     manager.cold_storage.upsert.assert_not_called()
                     manager.hot_storage.delete.assert_not_called()
 
@@ -462,10 +468,19 @@ class LoadingIntegrationTests(unittest.TestCase):
             self.assertIn(metadata["time"], prompt)
         archive = manager.cold_storage.upsert.call_args.kwargs
         self.assertTrue(archive["metadatas"][0]["move_pending"])
-        manager.cold_storage.get.return_value = archive
         manager.hot_storage.delete.reset_mock(side_effect=True)
         manager.hot_storage.count.return_value = 0
-        manager.restructure_hierarchical_memory(cortex)
+        manager.cold_storage.get.return_value = {**archive, "documents": ["Context: N/A | Spoke: N/A"]}
+        with self.assertRaisesRegex(ValueError, "장기기억 본문"):
+            manager.restructure_hierarchical_memory(cortex)
+        manager.hot_storage.delete.assert_not_called()
+        manager.cold_storage.get.return_value = archive
+        digest = {}
+        self.assertEqual(manager.restructure_hierarchical_memory(cortex, digest=digest), 2)
+        self.assertTrue(digest["resumed"])
+        self.assertEqual(digest["source_ids"], ["a", "b"])
+        self.assertEqual(digest["id"], archive["ids"][0])
+        self.assertIn("단위 변경", digest["archive_excerpt"])
         manager.hot_storage.delete.assert_called_once_with(ids=["a", "b"])
         cortex.compress_memories.assert_called_once()
 
@@ -543,7 +558,7 @@ class LoadingIntegrationTests(unittest.TestCase):
             "emotion": ("EmotionEngine",),
             "memory": ("FactNotepad", "MemoryManager", "MemoryRetrieval", "RetrievedMemory"),
             "perception": ("VisualObserver",),
-            "reasoning": ("ReasoningEngine",),
+            "reasoning": ("ReasoningEngine", "Stimulus"),
         }.items():
             stubs[name] = types.ModuleType(name)
             for symbol in symbols:
@@ -641,11 +656,16 @@ class LoadingIntegrationTests(unittest.TestCase):
                     patch.object(perception.VisualObserver, "_get_screen_text", return_value=["화면 글자"]),
                 ):
                     fallback = perception.VisualObserver()
-                    self.assertIn("[OCR fallback]", fallback.generate_summary(["unused.jpg"]))
+                    with self.assertLogs("baby", level="WARNING") as messages:
+                        self.assertIn("[OCR fallback]", fallback.generate_summary(["unused.jpg"]))
+                    eye.set_ocr_only(True)
+                    self.assertIsNone(eye.model)
+                    self.assertTrue(eye.enabled)
+                    self.assertIn("[OCR]", eye.generate_summary(["unused.jpg"]))
                 self.assertFalse(fallback.available)
         self.assertIn("loading warning", errors.getvalue())
         self.assertIn("inference warning", errors.getvalue())
-        self.assertIn("MLX unavailable", output.getvalue())
+        self.assertIn("MLX unavailable", messages.output[0])
 
 
 if __name__ == "__main__":

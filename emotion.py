@@ -108,10 +108,8 @@ class EmotionEngine:
         visual_summary: str,
         user_message: str,
         internal_thought: str,
-        is_silence: bool,
         expected_emotions: dict[str, float] | None,
-        trauma_memory: str = "",
-        flashback_memory: str = "",
+        recollection: str = "",
         retrieved_memory_context: str = "",
         *,
         allow_learning: bool = True,
@@ -119,13 +117,12 @@ class EmotionEngine:
         assessment: dict | None = None,
     ) -> tuple[str, float, float]:
         expected_emotions = parse_emotion_prediction(expected_emotions)
-        internal_stimulus = trauma_memory or flashback_memory
         context_text, query = self._emotion_input(
-            visual_summary, user_message, internal_thought, internal_stimulus, retrieved_memory_context, observation,
+            visual_summary, user_message, internal_thought, recollection, retrieved_memory_context, observation,
         )
-        # 아빠가 조용해도(is_silence) 내적 독백이나 시각 정보가 있으면 뇌는 돌아가는 중임.
         is_empty_ctx = not query.text.strip()
-        has_stimulus = bool(user_message or internal_stimulus or retrieved_memory_context or observation)
+        # 같은 화면을 보았으면 연관된 사건이 검색됐는지와 무관하게 관찰로 취급한다.
+        has_stimulus = bool(user_message or visual_summary or recollection or observation)
 
         # 상태 변화값 사전 연산 (내부 필드 필터링)
         # 조회나 저장이 실패하면 부분 결과가 정상 평가처럼 화면에 남지 않게 한다.
@@ -146,7 +143,7 @@ class EmotionEngine:
             and query_vector
         ):
             identity_context = self._build_context_text(
-                visual_summary, user_message, internal_thought, internal_stimulus,
+                visual_summary, user_message, internal_thought, recollection,
                 stable_emotion_context(retrieved_memory_context), observation,
             )
             predicted_valence = self._expected_valence_scalar(expected_emotions)
@@ -191,36 +188,6 @@ class EmotionEngine:
         self.arousal, self.valence, self.mood = next_aro, next_val, next_mood
         emotion_token = self._generate_token(surprise, self.valence, self.arousal, self.mood)
         return emotion_token, self.arousal, surprise
-
-    def peek_evaluate(
-        self,
-        visual_summary: str,
-        user_message: str,
-        internal_thought: str,
-        is_silence: bool,
-        expected_emotions: dict[str, float] | None,
-        trauma_memory: str = "",
-        flashback_memory: str = "",
-        retrieved_memory_context: str = "",
-    ) -> tuple[str, float, float]:
-        """
-        내부 정서 상태를 변이시키지 않고,
-        주어진 내적 독백이 유발할 감정 상태 토큰과 각성도를 가상으로 예측합니다.
-        """
-        expected_emotions = parse_emotion_prediction(expected_emotions)
-        internal_stimulus = trauma_memory or flashback_memory
-        _, query = self._emotion_input(
-            visual_summary, user_message, internal_thought, internal_stimulus, retrieved_memory_context,
-        )
-        has_stimulus = bool(user_message or internal_stimulus or retrieved_memory_context)
-
-        # 객체 상태(self.*)를 건드리지 않고 결과만 리턴받음
-        peek_aro, peek_val, peek_mood, surprise, _, _ = self._predict_next_states(
-            query, not query.text.strip(), has_stimulus, expected_emotions
-        )
-
-        peek_token = self._generate_token(surprise, peek_val, peek_aro, peek_mood)
-        return peek_token, peek_aro, surprise
 
     def _predict_next_states(
         self,
@@ -323,7 +290,7 @@ class EmotionEngine:
         visual_summary: str,
         user_message: str,
         internal_thought: str,
-        internal_stimulus: str,
+        recollection: str,
         retrieved_memory_context: str,
         observation: str = "",
     ) -> str:
@@ -332,7 +299,7 @@ class EmotionEngine:
                 part.strip()
                 for part in [
                     user_message,
-                    internal_stimulus,
+                    recollection,
                     visual_summary,
                     internal_thought,
                     retrieved_memory_context,

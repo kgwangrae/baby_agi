@@ -6,8 +6,9 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from config import VLM_MODEL_PATH, apply_model_cache_policy
-from model_loading import resolve_visual_model_path
+from config import apply_model_cache_policy
+from model_loading import VLM_MODEL_PATH, resolve_visual_model_path
+from technical_log import log
 
 apply_model_cache_policy()
 
@@ -30,6 +31,7 @@ class VisualObserver:
 
     def __init__(self, model_path: str | None = None, *, enabled: bool = True) -> None:
         self.model_path = model_path or VLM_MODEL_PATH
+        self.ocr_only = False
         self.enabled = enabled
         self.available = True
         self.last_summary: str | None = None
@@ -51,18 +53,27 @@ class VisualObserver:
             self.available = True
         except Exception as error:
             self.available = False
-            print(f"[System] Visual model unavailable. OCR fallback enabled. ({error})")
+            log.warning("시각 모델을 불러오지 못해 OCR로 전환합니다.", exc_info=True)
+
+    def set_ocr_only(self, selected: bool) -> None:
+        # 화면 관찰 권한을 건드리지 않고 다음 관찰부터 적용한다.
+        if selected != self.ocr_only:
+            self.ocr_only = selected
+            self._release_model()
 
     def enable(self) -> None:
         self.enabled = True
 
     def disable(self) -> None:
         self.enabled = False
+        self._release_model()
+
+    def _release_model(self) -> None:
+        self._model_initialized = False
         if self.model is None and self.processor is None:
             return
-        # 수면 중에는 그대로 두고, 사용자가 관찰을 끌 때만 큰 추론 모델에 자리를 돌려준다.
+        # 수면 중에는 그대로 두고, 관찰이나 시각 모델을 끄면 큰 추론 모델에 자리를 돌려준다.
         self.model = self.processor = None
-        self._model_initialized = False
         gc.collect()
         try:
             import mlx.core as mx
@@ -110,6 +121,8 @@ class VisualObserver:
             return ""
         if not img_paths:
             return self.SCREEN_UNAVAILABLE_SUMMARY
+        if self.ocr_only:
+            return self._ocr_fallback_summary(img_paths)
         self._load_model()
         if not self.available or self.model is None or self.processor is None:
             return self._ocr_fallback_summary(img_paths)
@@ -145,7 +158,7 @@ class VisualObserver:
                 verbose=verbose,
             )
         except Exception as error:
-            print(f"[System] Visual summary failed: {error}")
+            log.warning("화면 요약 실패로 OCR을 사용합니다.", exc_info=True)
             return self._ocr_fallback_summary(img_paths)
 
         summary = remove_forbidden_han(output.text).strip()
@@ -237,7 +250,7 @@ class VisualObserver:
                     extracted_texts.append(result["text"])
 
             except Exception as error:
-                print(f"[System] OCR failed: {error}")
+                log.warning("OCR 실패", exc_info=True)
                 extracted_texts.append("")
         return extracted_texts
 
@@ -248,7 +261,8 @@ class VisualObserver:
         joined_text = remove_forbidden_han(" ".join(screen_texts)).strip()
         if not joined_text:
             return self.UNSAFE_SUMMARY
-        return f"[OCR fallback] Visible text: {joined_text[:500]}"
+        source = "OCR" if self.ocr_only else "OCR fallback"
+        return f"[{source}] Visible text: {joined_text[:500]}"
 
     def _build_visual_prompt(self) -> str:
         return (

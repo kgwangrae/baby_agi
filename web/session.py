@@ -3,22 +3,33 @@
 from collections import deque
 from copy import deepcopy
 from datetime import datetime
+import json
 import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryFile
 import threading
 import time
 from urllib.parse import urlsplit
 
+import model_loading
 import model_profiles
-from experiment import checked, saved_conditions
+from technical_log import log
+from experiment import checked, saved_conditions, saved_settings
 from interaction import InputQueue, RecentSelection, load_recent_context
-from tools import parse_emotion_prediction
+from tools import parse_emotion_prediction, replace_state_file
 from web import archive, gguf
 from web.records import read_object
 
 
 class Session(InputQueue):
+    # 0.9초마다 화면을 갱신한다. 다른 탭의 빈 요청으로 지우지 않고 갱신이 끊기면 만료한다.
+    PRESENCE_TTL = 2.5
+
     def __init__(self) -> None:
         super().__init__()
+        self._presence = ("", 0.0)
         self.start_requested = threading.Event()
         self.exit_requested = threading.Event()
         self.seen_exit = threading.Event()
@@ -41,6 +52,7 @@ class Session(InputQueue):
         self.specs = {}
         self.model_plan: tuple[str, list[str]] | None = None
         self.profile: model_profiles.Profile | None = None
+        self.model_revision = 0
         self.installing = False
         self.install_note = ""
         self.settings_request = None
@@ -57,6 +69,8 @@ class Session(InputQueue):
             self.recent = []
             try:
                 self.state = read_object("runtime_state.json")
+                if "settings" in self.state:
+                    self.state["settings"] = saved_settings(self.state["settings"])
                 if "previous_expected_emotions" in self.state:
                     self.state["previous_expected_emotions"] = parse_emotion_prediction(self.state["previous_expected_emotions"])
                 self.recent = load_recent_context()
@@ -142,15 +156,115 @@ class Session(InputQueue):
 
     def model_catalog(self) -> dict:
         server = gguf.local_url()
-        return model_profiles.catalog(self._device(), gguf.models(server))
+        rows = gguf.inventory(server)
+        local = {name: gguf.local_model(row) for name, row in rows.items()}
+        catalog = model_profiles.catalog(self._device(), local)
+        names = {model_profiles.installed_name(name): name for name in rows if local[name]}
+        for group in catalog["slots"].values():
+            for item in group["recommended"] + group["installed"]:
+                tag = names.get(model_profiles.installed_name(item["tag"]))
+                if tag:
+                    row = rows[tag]
+                    details = row["details"]
+                    item.update(tag=tag, digest=row.get("digest"), parameters=details.get("parameter_size"),
+                                quantization=details.get("quantization_level"))
+        catalog["support_files"] = sorted(gguf.SUPPORT)
+        return catalog
+
+    @staticmethod
+    def _clear_deleted_choice(key: str) -> None:
+        # 시작 전의 미적용 선택은 저장하지 않는다. 디스크에 남은 삭제 대상만 지운다.
+        path = Path(archive.STATE)
+        data = read_object(path)
+        choices = data.get("model_choices")
+        if not isinstance(choices, dict):
+            return
+        changed = False
+        for slot in model_profiles.SLOTS:
+            tag = choices.get(slot)
+            if isinstance(tag, str) and tag and model_profiles.installed_name(tag) == key:
+                choices[slot] = ""
+                changed = True
+        if changed:
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            replace_state_file(temp, path)
+
+    def delete_model(self, name: str, digest: str) -> None:
+        server = gguf.local_url()
+        if not isinstance(name, str) or not isinstance(digest, str) or not digest:
+            raise ValueError("삭제할 모델을 다시 선택하세요.")
+        key = model_profiles.installed_name(name)
+        with self._condition:
+            self._check_model_change()
+            slots = [s for s in model_profiles.SLOTS if self.model_choices[s]
+                     and model_profiles.installed_name(self.model_choices[s]) == key]
+            before_start = self.phase == "ready"
+            active = self.state.get("model_info", "").partition("\n")[0]
+            if self.phase == "running" and (slots or not active or model_profiles.installed_name(active) == key):
+                raise ValueError("사용 중인 모델이에요. 먼저 다른 모델로 전환하세요.")
+            self.installing = True
+            self.model_plan = None
+            self.install_note = "모델 삭제 중"
+        try:
+            # 확인창을 연 뒤 다른 탭이나 Ollama에서 같은 이름을 다시 등록했을 수 있다.
+            row = gguf.inventory(server).get(name)
+            if not row or not gguf.local_model(row) or row.get("digest") != digest:
+                raise ValueError("설치 목록이 바뀌었어요. 삭제할 모델을 다시 확인하세요.")
+            gguf.request(server, "DELETE", "/api/delete", {"model": name}, timeout=30)
+            with self._condition:
+                if slots:
+                    self.model_choices = {**self.model_choices, **dict.fromkeys(slots, "")}
+                    self.state_version += 1
+                    self._schedule_model("")
+                self.model_revision += 1
+            if before_start:
+                try:
+                    self._clear_deleted_choice(key)
+                except (OSError, ValueError) as error:
+                    raise ValueError("모델은 삭제했지만 저장된 선택을 지우지 못했어요. 저장 폴더를 확인하세요.") from error
+        finally:
+            with self._condition:
+                self.installing = False
+                self.install_note = ""
+
+    def _prepare_file(self, kind, label):
+        # 별도 프로세스에서만 다운로드를 허용한다. 앱의 오프라인 설정은 그대로 둔다.
+        script = Path(__file__).resolve().parents[1] / "prepare_models.py"
+        note = f"{label} 준비 완료"
+        try:
+            with TemporaryFile() as errors, subprocess.Popen(
+                [sys.executable, str(script), kind], stderr=errors, stdout=subprocess.DEVNULL,
+            ) as process:
+                while process.poll() is None:
+                    if self.exit_requested.wait(0.3):
+                        process.terminate()
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                        return
+                if process.returncode:
+                    errors.seek(max(0, errors.tell() - 8192))
+                    raise RuntimeError(errors.read().decode(errors="replace"))
+        except Exception:
+            log.exception("%s 준비 실패", label)
+            note = f"{label} 준비 실패 · 연결과 저장 공간을 확인하세요. 자세한 내용은 technical_logs/baby.log에 있어요."
+        finally:
+            with self._condition:
+                self.installing = False
+                self.install_note = note
 
     def _progress(self, note: str) -> None:
         with self._condition:
             self.install_note = note
 
-    def choose_model(self, slot: str, name: str = "", *, download: bool = False, stream=None, length: int = 0) -> None:
+    def choose_model(
+        self, slot: str | None, name: str = "", *, download: bool = False, stream=None, length: int = 0,
+    ) -> None:
         """화면 관찰을 켤 때(on)나 끌 때(off) 쓸 모델을 정한다. 빈 이름은 장비 기준 선택이다."""
-        if slot not in model_profiles.SLOTS:
+        # 여러 모델을 등록할 때는 적용할 슬롯을 지정하지 않는다.
+        if slot not in model_profiles.SLOTS and not (slot is None and stream is not None):
             raise ValueError("화면 관찰을 켤 때와 끌 때 중 어느 쪽에 쓸지 골라 주세요.")
         # 목록 조회와 파일 전송 동안에도 다른 탭의 대화·상태 확인은 계속된다.
         server = gguf.local_url()
@@ -180,15 +294,20 @@ class Session(InputQueue):
                 gguf.verify_model(server, name, tags)
             with self._condition:
                 if not self.exit_requested.is_set():
-                    self._schedule_model("", slot, name)
+                    if slot is None:
+                        self.install_note = f"등록 완료 · {name}"
+                    else:
+                        self._schedule_model("", slot, name)
         except Exception as error:
             # 긴 파일 전송은 창을 닫아도 결과를 볼 수 있게 남긴다. 바로 끝나는 선택은 요청한 화면이 알린다.
-            self._progress(f"모델을 바꾸지 못했어요. {error}" if stream is not None else "")
+            self._progress(str(error) if stream is not None else "")
             raise
         finally:
             if not downloading:
                 with self._condition:
                     self.installing = False
+                    if stream is not None:
+                        self.model_revision += 1
 
     def _install_models(self, server: str, names: list[str], slot: str = "", choice: str = "") -> None:
         installed = []
@@ -204,10 +323,12 @@ class Session(InputQueue):
                 gguf.verify_model(server, choice)
         except Exception as error:
             retry = "다시 적용해 보세요." if slot else "모델 준비에서 다시 시도하세요."
+            log.exception("모델 설치 실패 · %s", name)
             failure = f"{model_profiles.short_name(name)} 설치 실패 · {error} · {retry}"
         finally:
             with self._condition:
                 self.installing = False
+                self.model_revision += 1
                 self.model_plan = None
                 if not self.exit_requested.is_set():
                     # 고른 모델을 받지 못했다면 선택을 바꾸지 않는다.
@@ -229,6 +350,24 @@ class Session(InputQueue):
                 self.exit_requested.set()
                 self.start_requested.set()
                 self.close()
+            elif action == "vision" and type(data.get("ocr")) is bool:
+                self._check_model_change()
+                self.model_choices = dict(self.model_choices)
+                if data["ocr"]:
+                    self.model_choices["vision"] = "ocr"
+                else:
+                    self.model_choices.pop("vision", None)
+                self.state_version += 1
+                self._schedule_model("")
+            elif action == "prepare_file" and self.phase == "ready":
+                self._check_model_change()
+                kind = data.get("kind")
+                if kind not in ("embedding", "vision"):
+                    raise ValueError("준비할 모델을 확인하세요.")
+                label = "임베딩 모델" if kind == "embedding" else "시각 모델"
+                self.installing = True
+                self.install_note = f"{label} 준비 중"
+                threading.Thread(target=self._prepare_file, args=(kind, label), daemon=True).start()
             elif action == "prepare_models" and self.phase in ("ready", "running"):
                 self._check_model_change()
                 if not self.model_plan or not self.model_plan[1] or data.get("names") != self.model_plan[1]:
@@ -238,6 +377,8 @@ class Session(InputQueue):
                 threading.Thread(target=self._install_models, args=self.model_plan, daemon=True).start()
                 self.model_plan = None
             elif action == "start" and self.phase == "ready" and type(data.get("observe")) is bool:
+                if self.installing:
+                    raise ValueError("모델 준비가 끝난 뒤 시작하세요.")
                 omitted = data.get("omit_recent", [])
                 if (not isinstance(omitted, list)
                         or any(type(n) is not int or not 1 <= n <= len(self.recent) for n in omitted)
@@ -267,7 +408,10 @@ class Session(InputQueue):
                 message.encode("utf-8")
                 if len(self._messages) >= 32:
                     raise ValueError("기다리는 메시지가 많아요. 잠시 뒤 다시 보내 주세요.")
-                self._messages.append(message)
+                if data.get("typed") is True:
+                    # 전송을 마친 글을 다음 메시지를 작성 중이라는 단서로 쓰지 않는다.
+                    self._presence = ("focused", time.monotonic())
+                self._messages.append((message, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
                 self._condition.notify_all()
             elif action == "cancel" and self.activity and data.get("turn") == self.turn:
                 self.cancel = True
@@ -277,7 +421,7 @@ class Session(InputQueue):
 
     def _take_message(self) -> str:
         # 버튼 명령이 앞뒤 대화에 합쳐지지 않도록 전송 단위로 처리한다.
-        message = self._messages.pop(0)
+        message = super()._take_message()
         self.activity = "user"
         self.turn += 1
         return message
@@ -285,14 +429,6 @@ class Session(InputQueue):
     def cancellation_requested(self) -> bool:
         with self._condition:
             return self.cancel
-
-    def has_pending_input(self) -> bool:
-        with self._condition:
-            return self.cancel or super().has_pending_input()
-
-    def should_interrupt_idle(self) -> bool:
-        with self._condition:
-            return self.cancel or super().should_interrupt_idle()
 
     def requested_settings(self) -> dict | None:
         with self._condition:
@@ -352,23 +488,40 @@ class Session(InputQueue):
                 for turn in value:
                     for field, role in (("dad", "user"), ("baby", "baby"), ("notice", "notice")):
                         if turn.get(field):
-                            self._append(role, turn[field], turn["time"])
+                            stamp = turn.get("reply_time") if role == "baby" else None
+                            end_time = turn.get("reply_end") if role == "baby" else None
+                            self._append(role, turn[field], stamp or turn["time"], end_time)
             else:
                 if kind in ("inference", "finish"):
                     self.reasoning = None
-                self._append(kind, value, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                stamp = self.input_time if kind == "user" else ""
+                self._append(kind, value, stamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
-    def _append(self, kind, value, stamp):
+    def _append(self, kind, value, stamp, end_time=None):
         self.serial += 1
-        self.events.append(dict(id=self.serial, turn=self.turn, kind=kind, value=deepcopy(value), time=stamp))
+        event = dict(id=self.serial, turn=self.turn, kind=kind, value=deepcopy(value), time=stamp)
+        if end_time and end_time != stamp:
+            event["end_time"] = end_time
+        self.events.append(event)
 
-    def snapshot(self, since: int, version: int = -1, request_id: str | None = None) -> dict:
+    def chat_presence(self) -> str:
         with self._condition:
+            signal, received = self._presence
+            return signal if time.monotonic() - received < self.PRESENCE_TTL else ""
+
+    def snapshot(
+        self, since: int, version: int = -1, request_id: str | None = None, *, presence: str | None = None,
+    ) -> dict:
+        with self._condition:
+            if self.phase == "running" and presence in ("focused", "typing"):
+                self._presence = (presence, time.monotonic())
             # 대화와 별개로 상태가 갱신된다. 이미 받은 긴 기억·화면 요약은 다시 보내지 않는다.
             snapshot = dict(
                 phase=self.phase, installing=self.installing, install_note=self.install_note,
                 model_choices=dict(self.model_choices), model_pending=self.model_pending,
-                local_models=self.local_models,
+                local_models=self.local_models, model_revision=self.model_revision,
+                model_files=dict(embedding=model_loading.EMBEDDING_MODEL_NAME,
+                                 vision=model_loading.VLM_MODEL_PATH),
                 activity=self.activity,
                 settings_pending=self.settings_request is not None,
                 settings_error=self.settings_error,
@@ -382,7 +535,7 @@ class Session(InputQueue):
                 accepted=request_id if request_id in self.requests else None,
                 observe=self.observe,
                 remote=self.remote,
-                pending=list(self._messages),
+                pending=[message for message, _ in self._messages],
                 cancel=self.cancel,
                 events=[e for e in self.events if e["id"] > since],
             )
@@ -407,6 +560,7 @@ class Session(InputQueue):
                 main_loop(ui=self, eyes_enabled=self.observe, recent_selection=self.recent_selection)
             except Exception as error:
                 with self._condition:
+                    log.exception("Baby 시작·실행 실패")
                     self.problem = f"{type(error).__name__} · {error}"
                     # 종료 중 저장 실패도 화면에서 확인할 때까지 남긴다.
                     self.exit_requested.clear()

@@ -73,11 +73,15 @@ class ActivityLogTest(unittest.TestCase):
             log.event("inference", {
                 "assessment": assessment,
                 "memories": [{"memory_id": "mem_a", "storage": "cold", "text": "private"}],
+                "recent_steps": [{"index": 1, "end_index": 3, "thought": "private"}],
+                "earlier_activity": [{"thought": "private"}],
                 "initial_context": {"facts": "private"}, "thought": "note", "prompt_tokens": 12,
             })
             self.assertIn("sources", assessment)  # 같은 평가를 앱에도 보낸다.
             self.assertEqual(assessment["embedding_view"], "private")
             log.event("finish", {"calls": 1})
+            log.event("activity", "digest")
+            log.event("digest_result", {"id": "mem_a", "archive_excerpt": "private"})
             rows = [
                 json.loads(line)
                 for path in sorted(log.directory.glob("*.jsonl"))
@@ -92,8 +96,11 @@ class ActivityLogTest(unittest.TestCase):
             self.assertEqual(inference["work"], 2)
             self.assertEqual(inference["value"]["memory_ids"], ["mem_a"])
             self.assertEqual(inference["value"]["memory_storage"], ["cold"])
+            self.assertEqual(inference["value"]["recent_step_indices"], [1, 2, 3])
             self.assertEqual(inference["value"]["prompt_tokens"], 12)
             self.assertEqual(inference["value"]["thought"], "note")
+            digest = next(row for row in rows if row["kind"] == "digest_result")
+            self.assertEqual(digest["value"], {"id": "mem_a"})
 
 
 if __name__ == "__main__":

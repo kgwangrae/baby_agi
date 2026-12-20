@@ -87,7 +87,7 @@ D & D \ge 0.15
 \end{cases}
 $$
 
-Here $D$ is the mean absolute difference across the three emotions. **Prediction error (RPE) measures surprise.** An unexpected delight and a deep disappointment can both be memorable, so the error is unsigned. When an external observation has a complete forecast and the error exceeds the threshold (0.3 by default), Baby records **how pleasant or unpleasant** the experience felt by updating the stored valence for that context.
+Here $D$ is the mean absolute difference across the three emotions. **Prediction error (RPE) measures surprise.** An unexpected delight and a deep disappointment can both be memorable, so the error is unsigned. When an external observation has a complete forecast and the error exceeds the threshold (0.18 by default), Baby records **how pleasant or unpleasant** the experience felt by updating the stored valence for that context.
 
 $$v_{\mathrm{stored}}=v+0.35(p-v)$$
 
@@ -185,13 +185,18 @@ The underlying claim is simple: language itself can be treated as a human-facing
 </details>
 
 <details>
-<summary>Try a GGUF model you downloaded</summary>
+<summary>Try a downloaded GGUF or Safetensors model</summary>
 
-1. Open **상태 → 추론 모델 선택** and choose whether the model applies when screen observation is on (**켤 때**) or off (**끌 때**). Pick an already imported model under **그 밖에 설치된 모델**, or choose **새 GGUF 파일 등록…** and select **GGUF 파일 등록…** to import one.
-2. Choose a `.gguf` chat model that can respond in JSON. For a split model, select **all shards of one quantization** with their original filenames. For example, select all five `q4_k_m` files for [Qwen2.5 32B Instruct](https://huggingface.co/Qwen/Qwen2.5-32B-Instruct-GGUF/tree/main). This requires [Ollama with split GGUF support](https://github.com/ollama/ollama/blob/main/docs/import.mdx).
-3. Check the name and temporary disk space required, then select **등록 후 적용**. Keep the tab open until the import finishes.
+Open **상태 → 추론 모델 선택** and choose whether the model applies when screen observation is on (**켤 때**) or off (**끌 때**). Select an installed model from the list, or choose **새 모델 등록… → 모델 등록…**. Use a chat model that can respond in JSON.
 
-**An imported model is used only in the screen observation state you chose, and the choice carries over to the next run.** If memory is tight, apply the **기본** entry to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a GGUF it used, it asks Ollama to unload it on exit.
+- **GGUF 파일 선택** accepts multiple models at once. For a [split model](https://github.com/ollama/ollama/blob/main/docs/import.mdx), select all shards of the same quantization with their original filenames.
+- **Safetensors 폴더** takes one model directory containing `model.safetensors` or its shards, `config.json` and a tokenizer. Expand **등록 파일** to review which files will be sent. Baby skips subdirectories. Check that [Ollama](https://docs.ollama.com/import) supports the model.
+
+Check names and temporary disk space, then keep the tab open until the import finishes. **A single model** is applied after import. **For multiple models**, Baby imports eligible entries in sequence and keeps your current selection. Apply the model you want from the list. You can retry failed entries without repeating successful imports.
+
+The switch takes effect after the current task. Check the model requested for each step under **활동 보기**. If replies look garbled, try a short greeting in a fresh Ollama chat and compare each original file’s SHA-256 with the publisher’s checksum. **삭제** removes only the confirmed tag from local Ollama. Your source files and memories stay intact.
+
+**The model applies only to the screen observation state you chose. Baby saves the choice once it starts.** If memory is tight, apply the **기본** entry to restore the default selection policy. The model stays installed in local Ollama. If Baby can’t determine the size of a model it used, it asks Ollama to unload it on exit.
 
 </details>
 
@@ -276,14 +281,14 @@ $env:PATH = "$nv\cudnn\bin;$nv\cu13\bin\x86_64;$env:PATH"
 
 ### ⚠️ First-Time Boot Note (Vision and Embedding Model Downloads)
 
-Before the first run, download the vision model (Qwen2-VL) and embedding model (`paraphrase-multilingual-MiniLM-L12-v2`) from Hugging Face.
+Open the app and choose **상태 → 모델 파일 → 임베딩 준비** before starting Baby. For scene descriptions in addition to text recognition, use **시각 모델 준비** to download Qwen2-VL. To fetch both models from a terminal, run
 
 ```sh
 python prepare_models.py
 ```
 
-* Subsequent runs use the local cache by default. To download just one model, run `python prepare_models.py embedding` or `python prepare_models.py vision`.
-  * Downloading the vision model is optional. In the status panel, `[OCR fallback]` in the last screen summary means text recognition is being used instead of the vision model.
+* At runtime, Baby uses only the local cache for these models. To download just one model, run `python prepare_models.py embedding` or `python prepare_models.py vision`.
+  * Choose **OCR만 사용** to skip loading the vision model. Screen observation permission is separate. In the status panel, `[OCR fallback]` in the last screen summary means text recognition is being used instead of the vision model.
 
 ### Start from the Sample State Snapshot
 
@@ -316,26 +321,37 @@ Short execution examples are available in [`demo/ko`](demo/ko/). Currently, it i
 
 - Review the last saved state and memories before starting. Check the screen observation setting, then select **Baby 시작하기**. Observation defaults to off when there is no saved preference. The app itself may appear in captures.
 - In **상태** (state), control sleep and screen observation independently. **기억** (memory) shows episodic, archived and emotional memories, the fact notepad and free-form notes. **활동 기록** (activity) shows retrieved memories and tool results for each reasoning step. On narrow screens, select **상태와 기록**.
-- While you wait, select **활동 보기** (view activity). The app shows which call is running and the note Baby returned after each completed call. Expand a step to see the previous and new predictions and elapsed time. Select **상태 변화 보기** to compare emotions, fatigue, and reported burden before and after the step. Longer records open in a larger view. If screen observation is on, Baby may see those records on the next turn.
+- While you wait, select **활동 보기** (view activity). The app shows which call is running. At each step, Baby first gives a brief reason in **속생각** (thought), even when replying or staying quiet. If the reason is missing or comes after the action, the app stops before carrying out that step. Expand a step to see the previous and new predictions and elapsed time. Select **상태 변화 보기** to compare emotions, fatigue, and reported burden before and after the step. Longer records open in a larger view. If screen observation is on, Baby may see those records on the next turn.
 - Choose **실험 → 수면 → 5배 → 변경 적용** to speed up sleep. Fatigue subsides faster and opportunities to dream or organize memories come sooner. Model calls still take real time and memory dates stay on the calendar. If you put Baby to sleep manually, wake Baby manually too.
   - You can also adjust the cost of looking for a cue for a dream or spontaneous recall, or the threshold for updating emotional memory. Change one setting at a time. In **활동 보기**, check what Baby retrieved, how far the prediction missed, and whether emotional memory changed.
   - Changes take effect between tasks. The settings and the last 50 changes are saved in `runtime_state.json` and carry over to the next run. Restoring defaults keeps the memories Baby has formed.
-- Under **실험 → 교류 필요도** (need for interaction), adjust how the value grows during waking hours and falls after a reply. By default it starts at 0, reaches 0.5 after two hours and 0.75 after four. A reply to a user halves the current value. The clock pauses during sleep and while the app is off. Set **추론에 교류 필요도 전달** to 0 to keep tracking the value without including it in the model input.
-- Set **실험 → 사고와 피로 → 같은 생각을 연달아 한 횟수 전달** to 0 to log repetitions during dreams and spontaneous thought without showing the count to Baby. Compare with the default (1) in **활동 보기**. After the same thought occurs twice, check what Baby does next and which actions were still available.
+- Under **실험 → 사고와 피로**, set separate intervals for spontaneous thoughts while awake (120 seconds by default) and dreams (240 seconds). Shorter intervals give Baby more chances to think. With screen observation on, a shorter waking interval also means more screen reads. A previously saved custom interval now applies only while awake.
+- Under **실험 → 교류 선호도**, choose a value from −1 (prefers time alone) to +1 (prefers company), then click **변경 적용**. This trait stays fixed regardless of time or the number of exchanges.
+  - The default **−0.2** indicates a slight preference for time alone. **0** is neutral. Uncheck **추론에 교류 선호도 전달** to omit both the value and the scale. Expand a step in **활동 보기** to see the setting and whether the prompt included it.
+  - **추론에 대화창 상태 전달** is on by default. Even with screen observation off, an awake Baby can tell at each step whether the chat window has focus or there was recent typing. **활동 보기** shows the cue sent to the model. The cue contains no draft text. If you enable screen observation separately, a screenshot may include a visible draft.
+- **What did Baby carry forward?** Conversations, screen changes, spontaneous recall, and dreams use the same decision process. Open any step in **활동 보기** to see how many exchanges went into that request. **이전 활동 보기** shows what carried over from earlier activities. **앞선 단계 보기** shows each earlier thought alongside the words Baby sent, the tool input and result, or the memory lookup from that step.
+  - Each decision includes the current time and the time of the original input, even when the preference is hidden. Recent conversations show when each message arrived and when Baby replied. Earlier steps show when Baby spoke, thought, received a tool result or looked up a memory. Grouped replies and repeated steps show the first and last times.
+  - **실행 완료** means the tool returned a result. Check whether it meets the request. Consecutive steps with identical visible content appear together, for example as “추론 1~3”. Each execution still has its own record.
+  - **Baby can keep thinking after speaking.** Follow-up steps use the time and calls left in the same task. Replies to one message share a single entry in `recent_context.json`, which keeps up to eight exchanges (200 characters per field). **최근 대화 보기** still shows the conversation sent before that reply. Speech in dreams stays out of the chat.
+  - In **실험 → 최근 생각**, choose how many steps to share across the current task and earlier activities. The default is eight steps, with up to 500 characters per thought. Earlier activities expire 300 seconds after they end or when the session ends. Set the time to 0 to use the step limit alone. Set the step limit to 0 to omit earlier thoughts and activities while keeping recent exchanges, the current input, words already sent and tool results from this task, and the latest memory lookup.
+  - **If you send a message mid-task**, Baby waits for the current call to return and starts the new message at call 1. Fatigue and actual results carry over. An unsent reply stays briefly in recent activity. Baby can use it, change it or move on.
 - Under **실험 → 한 작업의 추론 한도**, set the maximum number of calls per turn, the time budget, and the output token limit per call. Baby can only wrap up on the last call, so it needs at least two calls to use a calculator and answer based on the result.
-- To compare long inputs or larger models, open **실험 → 모델 입력과 대기** to adjust the context limit and response timeouts. A context limit of 0 uses Ollama's setting. Keep the starting state and model fixed, change one setting at a time, and compare processed input and timeouts. Expand a step in **활동 보기** to see cached input tokens, input processing time and generation time when the server reports them.
-- To see where an answer might have come from, open **활동 보기 → 추론 1 → 함께 보낸 대화와 수첩**. Check whether the answer was already in the recent conversation or fact notepad at the start of that turn.
+- To compare long inputs or larger models, open **실험 → 모델 입력과 대기** to adjust the context limit and response timeouts. Reasoning and memory compression each default to a five-minute timeout, adjustable up to ten minutes. Reasoning also stops at the remaining time limit for the task. A context limit of 0 uses Ollama's setting. Keep the starting state and model fixed, change one setting at a time, and compare processed input and timeouts. Expand a step in **활동 보기** to see cached input tokens, input processing time and generation time when the server reports them.
+- To see where an answer might have come from, open **활동 보기 → 추론 1 → 시작할 때 보낸 수첩과 단서**. Check whether the answer was already in the fact notepad or the previous decision.
   - Under **추론 입력**, **사건 기억(단기)** and **장기 보관 기억** distinguish where each episode was stored at retrieval time. **정서 판단** lists the emotional memories used to estimate the reaction.
+- Open **활동 보기 → 기억 정리** to see which candidates Baby archived and how many records it deleted. For combined episodes, the entry includes the source IDs and an excerpt from the saved summary.
 - Under **기억 → 자유 메모**, see what Baby writes, groups or discards. Only the text is required. Baby can add or change titles and group names later. It can search notes and dated diary entries together by keyword. Only requested records appear in the context.
   - Discarded notes disappear from Baby’s searches but remain visible here and in ZIP backups. Use **전체 ZIP 백업** to keep the full diary and notes. Diagnostic text exports may include what Baby read or wrote through tools.
 - To see what Baby chooses to save in the **fact notepad**, use ordinary conversation, even for names and birthdays. Check **활동 보기** for the request and its outcome. Enter `/facts` to see the current entries.
   - To edit the notepad yourself, enter a single line such as `/facts set Baby name = Robin` while Baby is awake and has enough energy. This overwrites any existing value for that key and skips the model call. The conversation history records which entry you edited without copying the value.
 - **작업 중단** stops further work at the next available checkpoint. An ongoing call may finish and previous writes remain in effect. Closing the tab leaves Baby running. Select **종료** and wait for the process to finish.
-  - Across restarts, Baby skips an identical change to the fact notepad, diary or notes if it succeeded or may have taken effect in an unfinished task. This restriction ends when Baby replies or finishes quietly. If the outcome is uncertain, check the affected record before asking again.
+  - Across restarts, Baby skips an identical change to the fact notepad, diary or notes if it succeeded or may have taken effect in an unfinished task. The restriction lifts when Baby finishes the task. If the outcome is uncertain, check the affected record before asking again.
 - The app saves its state in the current working folder. Only excerpts of recent conversations carry over on restart. **활동 보기** shows recent events from this run.
 
 <details>
 <summary>Review a past run or export memories</summary>
+
+Technical errors go to `technical_logs/baby.log`. Baby keeps up to three previous files, about 2 MiB each. Review error messages and file paths before sharing.
 
 The app writes a JSONL trace for each run under `activity_logs/`. **Even a summary can contain private conversations, screen descriptions, and memories.** Check before sharing. To remove an old trace, close Baby and delete that run’s folder.
 
@@ -395,11 +411,11 @@ Before starting Baby, select **기억 → 실험 상태 백업·복원 → 전�
 1. **Ask with memories intact.** Turn off screen observation so Baby cannot read the answer on your screen. Start Baby, ask the question, and check the answer and **활동 보기 → 추론 1**. Before quitting, select **기억 → 기억 다운로드 → 텍스트 파일 다운로드**. With default logging, the file includes the current memories and the exact requests sent to the model.
 2. **Clear only episodic and archived memories.** Quit, reopen the app, and select the same ZIP. Choose **실험 상태(활동 기록 유지) → 선택 범위 복원** to restore the starting state and keep the local activity logs. Then select **사건·장기 기억 → 선택 범위 초기화**. Check that screen observation is off and repeat the question using the same model.
 
-**Before comparing answers, check how the correction reached the model.** In each run, check **사건 기억·일기·메모** (memories, diary entries and notes) and **함께 보낸 대화와 수첩** (conversation, notepad, and previous decision) under **추론 1**. If Baby searches again or reads a diary, check the next model call, too.
+**Before comparing answers, check how the correction reached the model.** In each run, check **사건 기억·일기·메모** (memories, diary entries and notes), **최근 대화 보기** (recent exchanges) and **시작할 때 보낸 수첩과 단서** (notepad and prior cues) under **추론 1**. If Baby searches again or reads a diary, check the next model call, too.
 
 - If the model never received the original episode in the first run, the two answers tell you little about its effect.
 - If the correction also appears in recent conversation, repeat both runs from the same ZIP. After restoring the snapshot and applying any reset, select just the exchange with the correction under **첫 질문에서 최근 대화 제외** on the start screen. Check the notepad and the previous decision for the same clue.
-  - This skips the exchange in recent conversation for every model call on the first question. The next question uses the usual history. To clear the saved conversation, use **최근 대화 → 선택 범위 초기화**.
+  - This skips the exchange in recent conversation during autonomous activity before the first question and for all calls on that question. The next question uses the usual history. To clear the saved conversation, use **최근 대화 → 선택 범위 초기화**.
 
 **What the snapshot restores and what to keep separately**
 

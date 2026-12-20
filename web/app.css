@@ -42,6 +42,7 @@ p {font-size: .94rem; margin: 10px 0 16px; white-space: pre-wrap; overflow-wrap:
 #modelBadge {max-width: 75%; overflow-wrap: anywhere; white-space: normal; text-align: right}
 #modelInfo {white-space: pre-line; font-size: .88rem; overflow-wrap: anywhere; margin-bottom: 0}
 #modelSummary {display: block; margin-top: 3px; font-weight: 400; font-size: .85rem; overflow-wrap: anywhere}
+#filePanel small {display: block; overflow-wrap: anywhere}
 #modelPanel .select {display: grid; grid-template-columns: 4.2rem minmax(0, 1fr); margin: 0 0 10px; font-size: .92rem}
 #modelPanel select {min-width: 0; width: 100%; text-overflow: ellipsis}
 #modelPanel[open] #modelSummary {display: none}
@@ -202,10 +203,15 @@ dialog::backdrop {background: #19232866}
 #fields {padding: 0; border: 0; margin: 0; min-width: 0}
 .setting {display: grid; grid-template-columns: minmax(0, 1fr) 6rem; align-items: center; gap: 5px 10px; margin-bottom: 22px}
 .setting label {font-size: .93rem; font-weight: 600}
-.setting input {width: 100%; min-width: 0; padding: 8px; border: 1px solid #adb5bd; border-radius: 10px; font: inherit}
+.setting input:not([type=checkbox]) {width: 100%; min-width: 0; padding: 8px; border: 1px solid #adb5bd; border-radius: 10px; font: inherit}
+.setting input[type=checkbox] {justify-self: end}
 .setting small, .rates {grid-column: 1 / -1; word-break: keep-all}
 .rates {display: flex; gap: 8px; margin-top: 5px}
 .rates button {flex: 1}
+.preferences {grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px}
+@media (max-width: 420px) {.preferences {grid-template-columns: repeat(2, minmax(0, 1fr))}}
+.preferences button {padding: 6px; font-size: .87rem}
+.preferences button[aria-pressed=true] {background: var(--peach); color: #973f26; box-shadow: inset 0 0 0 2px currentColor}
 #settingsForm .actions {flex-wrap: wrap; justify-content: space-between; margin: 12px 0}
 .applyBar {display: flex; align-items: center; gap: 10px; position: sticky; bottom: -1px; background: white; padding: 10px 0}
 #apply {margin-left: auto; flex-shrink: 0}
@@ -237,15 +243,18 @@ dialog::backdrop {background: #19232866}
 
 #modelDialog {width: min(460px, 94vw); max-height: 90dvh; word-break: keep-all; overflow-wrap: anywhere}
 #modelForm {display: block; padding: 0; border: none; box-shadow: none}
-#modelForm label {display: block; font-weight: 650; margin: 16px 0 6px}
-#modelForm select, #modelFiles {width: 100%; min-width: 0}
-#modelFiles {font: inherit; font-size: .88rem}
-#modelFiles::file-selector-button {padding: 9px 12px; border: 0; border-radius: 10px; margin-right: 10px; cursor: pointer; background: var(--soft); color: var(--ink); font: inherit; font-weight: 650}
+#modelForm label {display: block; font-weight: 650; font-size: .9rem; margin-bottom: 6px}
+#modelForm .modelActions button {white-space: normal; font-size: .86rem}
+#modelForm .importFooter {position: sticky; bottom: -26px; background: white; border-top: 1px solid var(--line); padding: 10px 0 16px; margin-bottom: -16px}
+#modelForm .importFooter p {margin: 0 0 8px}
+#importList > div {padding-block: 8px; border-top: 1px solid var(--line)}
+#importList label span {white-space: nowrap}
+#importList .problem {color: #923b22}
 #modelForm small, #modelForm p {display: block; margin-top: 7px; font-size: .9rem}
 .alias {display: flex; align-items: center; gap: 6px; color: var(--muted)}
 .alias input {min-width: 0; flex: 1; padding: 8px; border-radius: 10px; border: 1px solid #adb5bd; font: inherit}
 #modelForm p:empty {display: none}
-#modelForm #modelPolicy {margin: 16px 0; padding: 12px; border-radius: 12px; background: var(--soft)}
+#modelForm #modelPolicy {margin: 8px 0; padding: 10px; border-radius: 12px; background: var(--soft)}
 #modelProgress, #fileSize {color: #116b75}
 #modelError:not(:empty) {color: #923b22; margin-bottom: 14px}
 #modelInstallNote {white-space: pre-line; overflow-wrap: anywhere}

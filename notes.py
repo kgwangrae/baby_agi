@@ -108,6 +108,13 @@ def _active(records: dict[str, dict], key: str) -> dict:
     return records[key]
 
 
+def note_edit_matches(args: dict) -> bool:
+    """부분 수정에서 생략한 제목·묶음 등은 비교하지 않는다."""
+    changes = note_changes("write_note", args)
+    record = _active(load_notes(), changes.pop("id"))
+    return all(record[field] == value for field, value in changes.items())
+
+
 def change_note(name: str, args: Any) -> str:
     changes = note_changes(name, args)
     records = load_notes()

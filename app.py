@@ -12,6 +12,7 @@ import threading
 import webbrowser
 
 from interaction import single_runtime
+from technical_log import configure, log
 from web import archive
 from web.records import COLLECTIONS, PAGE_SIZE, cleanup_preview, export_records, read_page, remove_reviewed
 from web.session import Session
@@ -121,11 +122,11 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if self.path == "/restore":
                 return self.restore(size)
-            if self.path == "/gguf-import":
+            if self.path == "/model-import":
                 if size <= 0 or self.headers.get("Transfer-Encoding"):
-                    raise ValueError("GGUF 파일 크기를 확인할 수 없어요.")
+                    raise ValueError("모델 파일 크기를 확인할 수 없어요.")
                 self.connection.settimeout(120)
-                session.choose_model(self.headers.get("X-Baby-Slot", ""), stream=self.rfile, length=size)
+                session.choose_model(self.headers.get("X-Baby-Slot"), stream=self.rfile, length=size)
                 return self.send(200, {})
             if not 0 < size <= 65536:
                 raise ValueError("한 번에 보낼 내용이 너무 길어요. 나눠 보내 주세요.")
@@ -134,7 +135,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("요청 내용을 확인해 주세요.")
             if self.path == "/state":
                 out = session.snapshot(
-                    int(data.get("since", 0)), int(data.get("version", -1)), data.get("request_id")
+                    int(data.get("since", 0)), int(data.get("version", -1)), data.get("request_id"),
+                    presence=data.get("presence"),
                 )
             elif self.path == "/trend":
                 out = session.trend_snapshot()
@@ -160,6 +162,11 @@ class Handler(BaseHTTPRequestHandler):
                 out = {"names": session.plan_models()}
             elif self.path == "/model-catalog":
                 out = session.model_catalog()
+            elif self.path == "/model-delete":
+                with self.server.records_lock:
+                    self.finish_rollback()
+                    session.delete_model(data.get("name"), data.get("digest"))
+                out = {}
             elif self.path == "/model-select" and isinstance(data.get("name"), str):
                 session.choose_model(data.get("slot"), data["name"], download=data.get("download") is True)
                 out = {}
@@ -217,7 +224,11 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as error:
-            self.send(400, {"error": str(error)})
+            if isinstance(error, ValueError) and not error.__cause__:
+                log.warning("요청 거절 · %s", str(error)[:512])
+            else:
+                log.exception("앱 요청 실패")
+            self.send(400, {"error": str(error) or type(error).__name__})
 
 
 def run():
@@ -240,4 +251,9 @@ def run():
 
 if __name__ == "__main__":
     with single_runtime():
-        run()
+        configure()
+        try:
+            run()
+        except Exception:
+            log.exception("앱 실행 실패")
+            raise

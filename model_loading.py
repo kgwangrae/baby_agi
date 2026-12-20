@@ -10,6 +10,9 @@ from typing import Any
 import config
 
 
+# 기억을 검색하는 모델을 바꾸면 기존 벡터와 비교할 수 없으므로 실행 중 교체하지 않는다.
+EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
+VLM_MODEL_PATH = "mlx-community/Qwen2-VL-7B-Instruct-4bit"
 LOADED_EMBEDDING_REVISION: str | None = None
 
 
@@ -62,7 +65,7 @@ def _report_model(kind: str, path: Path) -> None:
 
 
 def _embedding_repo_id() -> str:
-    name = config.EMBEDDING_MODEL_NAME
+    name = EMBEDDING_MODEL_NAME
     return name if "/" in name else f"sentence-transformers/{name}"
 
 
@@ -71,7 +74,7 @@ def _load_embedding_model(
 ) -> tuple[Any, Path]:
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    model_path = Path(config.EMBEDDING_MODEL_NAME).expanduser()
+    model_path = Path(EMBEDDING_MODEL_NAME).expanduser()
     kwargs: dict[str, Any] = {"local_files_only": local_files_only}
     try:
         # modules.json 누락 시 다른 pooling 모델로 자동 대체되는 것을 막는다.
@@ -92,7 +95,7 @@ def _load_embedding_model(
                 revision=revision,
                 local_files_only=local_files_only,
             ))
-            model_name = config.EMBEDDING_MODEL_NAME
+            model_name = EMBEDDING_MODEL_NAME
             kwargs["revision"] = _snapshot_revision(manifest.parent) or revision
 
         from sentence_transformers import SentenceTransformer
@@ -102,8 +105,8 @@ def _load_embedding_model(
         return SentenceTransformer(model_name, **kwargs), manifest.parent
     except LocalEntryNotFoundError as error:
         raise RuntimeError(
-            f"Embedding model files are unavailable for '{config.EMBEDDING_MODEL_NAME}'. "
-            "Run 'python prepare_models.py embedding' with network access, then retry. "
+            f"Embedding model files are unavailable for '{EMBEDDING_MODEL_NAME}'. "
+            "상태 → 모델 파일 → 임베딩 준비에서 받거나 'python prepare_models.py embedding'을 실행하세요. "
             f"Original error: {error}"
         ) from error
 
@@ -112,7 +115,7 @@ def load_embedding_model() -> Any:
     global LOADED_EMBEDDING_REVISION
     config.apply_model_cache_policy()
     encoder, path = _load_embedding_model(
-        local_files_only=config.USE_LOCAL_MODEL_CACHE_ONLY,
+        local_files_only=True,
         revision=config.EMBEDDING_MODEL_REVISION,
     )
     _report_model("Embedding model", path)
@@ -123,7 +126,7 @@ def load_embedding_model() -> Any:
 def prepare_embedding_model() -> None:
     config.apply_model_cache_policy(local_files_only=False)
     revision = config.EMBEDDING_MODEL_REVISION
-    if revision is None and not Path(config.EMBEDDING_MODEL_NAME).expanduser().is_dir():
+    if revision is None and not Path(EMBEDDING_MODEL_NAME).expanduser().is_dir():
         revision = _cached_revision(
             _embedding_repo_id(), cache_dir=os.environ.get("SENTENCE_TRANSFORMERS_HOME"),
         )
@@ -154,7 +157,7 @@ def _resolve_visual_model_path(
     except LocalEntryNotFoundError as error:
         raise RuntimeError(
             f"Visual model files are unavailable for '{path}'. "
-            "Run 'python prepare_models.py vision' with network access, then retry. "
+            "상태 → 모델 파일 → 시각 모델 준비에서 받거나 'python prepare_models.py vision'을 실행하세요. "
             f"Original error: {error}"
         ) from error
 
@@ -162,9 +165,9 @@ def _resolve_visual_model_path(
 def resolve_visual_model_path(path: str) -> str:
     # MLX-VLM의 load()가 local_files_only를 항상 전달하는 것은 아니므로 경로를 먼저 확인한다.
     config.apply_model_cache_policy()
-    revision = config.VLM_MODEL_REVISION if path == config.VLM_MODEL_PATH else None
+    revision = config.VLM_MODEL_REVISION if path == VLM_MODEL_PATH else None
     model_path = _resolve_visual_model_path(
-        path, local_files_only=config.USE_LOCAL_MODEL_CACHE_ONLY, revision=revision,
+        path, local_files_only=True, revision=revision,
     )
     _report_model("Visual model files", Path(model_path))
     return model_path
@@ -172,7 +175,7 @@ def resolve_visual_model_path(path: str) -> str:
 
 def prepare_visual_model() -> None:
     config.apply_model_cache_policy(local_files_only=False)
-    path = config.VLM_MODEL_PATH
+    path = VLM_MODEL_PATH
     revision = config.VLM_MODEL_REVISION
     if revision is None and not Path(path).expanduser().is_dir():
         revision = _cached_revision(path)

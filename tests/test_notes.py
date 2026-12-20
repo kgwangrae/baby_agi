@@ -98,29 +98,72 @@ class NoteTests(unittest.TestCase):
         self.assertTrue(NOTES_PATH.is_symlink())
         self.assertEqual(json.loads(self.pad.file_path.read_bytes()), {})
 
-    def test_retry_after_interruption_and_reading_a_note_before_discard(self):
+    def record_tasks(self):
         main = self.main
         engine = main.ReasoningEngine()
         emotion = Mock(arousal=0.0, mood=0.0, valence=0.0)
-        emotion.evaluate.return_value = emotion.peek_evaluate.return_value = ("", 0.0, 0.0)
+        emotion.evaluate.return_value = ("", 0.0, 0.0)
         memories = Mock()
         memories.retrieve_memory.return_value = main.MemoryRetrieval()
 
         def action(name, **args):
-            return engine._parse_response(json.dumps(dict(tool=dict(name=name, args=args))))
+            return engine._parse_response(json.dumps(dict(thought="기록을 정리하자", tool=dict(name=name, args=args))))
 
-        def run(*outputs):
+        def run(*outputs, origin="user"):
             events = []
             with patch.object(engine, "process", side_effect=outputs) as send, redirect_stdout(StringIO()):
                 main._run_reasoning_cycle(
                     SimpleNamespace(enabled=False), emotion, memories, self.pad, engine, main.RuntimeState.load(),
-                    "", "메모", False, "", "", report=lambda event, data: events.append((event, data)),
+                    main.Stimulus(origin, "메모"), report=lambda event, data: events.append((event, data)),
                 )
             return [d["status"] for e, d in events if e == "tool"], [c.kwargs["past_memories"] for c in send.call_args_list]
 
-        cut = engine._parse_response('{"response":"미완성"}')
+        cut = engine._parse_response('{"thought":"결과를 전하자","response":"미완성"}')
         cut.status = "truncated"
-        done = engine._parse_response('{"response":"확인"}')
+        done = engine._parse_response('{"thought":"결과를 전하자","response":"확인"}')
+        return action, run, cut, done, emotion
+
+    def test_return_to_an_earlier_value_after_an_edit(self):
+        action, run, cut, done, emotion = self.record_tasks()
+        won = action("write_fact", key="Unit", value="원")
+        self.assertEqual(run(won, cut)[0], ["success"])
+        changed = action("write_fact", key="unit", value="천 원")
+        self.assertEqual(run(changed, done, origin="recall")[0], ["success"])
+        alias = action("write_fact", key="UNIT", value=" 원 ")
+        statuses, _ = run(alias, won, action("calculate_math", expression="2+2"), done)
+        self.assertEqual(statuses, ["success", "blocked", "success"])
+        self.assertEqual(self.main.FactNotepad().facts, {"Unit": "원"})
+
+        self.tool("write_note", text="초기")
+        key, = load_notes()
+        edit = action("write_note", id=key, text="원")
+        statuses, _ = run(edit, action("write_note", id=key, group="표"), edit,
+                          action("write_note", id=key, text="천 원"), edit, done)
+        self.assertEqual(statuses, ["success", "success", "blocked", "success", "success"])
+        note = load_notes()[key]
+        self.assertEqual((note["text"], note["group"]), ("원", "표"))
+        for call in emotion.evaluate.call_args_list:
+            self.assertNotIn("Same write skipped", call.kwargs.get("observation", ""))
+
+    def test_no_overwrite_when_an_earlier_edit_cannot_be_verified(self):
+        action, run, cut, done, _ = self.record_tasks()
+        self.tool("write_note", text="처음")
+        key, = load_notes()
+        edit = action("write_note", id=key, text="수정")
+        with patch.object(self.main, "_execute_requested_tool", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            run(edit)
+        self.assertEqual(run(edit, done)[0], ["blocked"])
+        self.assertEqual(load_notes()[key]["text"], "처음")
+
+        self.assertEqual(run(edit, cut)[0], ["success"])
+        self.tool("write_note", id=key, text="다른 내용")
+        with patch("notes.load_notes", side_effect=OSError("read failed")):
+            self.assertEqual(run(edit, done)[0], ["error"])
+        self.assertEqual(load_notes()[key]["text"], "다른 내용")
+
+    def test_retry_after_interruption_and_reading_a_note_before_discard(self):
+        action, run, cut, done, emotion = self.record_tasks()
         self.assertEqual(run(action("write_note", text="임시계산"), cut)[0], ["success"])
         self.assertEqual(run(action("write_note", text="임시계산", title=""), done)[0], ["blocked"])
         key, = load_notes()

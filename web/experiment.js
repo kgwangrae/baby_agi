@@ -5,14 +5,31 @@ const inputs = new Map(), groups = new Map();
 function settingValue(key, overrides) {
   return overrides[key] ?? specs[key].default;
 }
+function settingText(key, n) {
+  if (n == null) return "미설정";
+  if (key === "RECENT_STEP_LIMIT" && n === 0) return "0 끔";
+  if (key === "RECENT_ACTIVITY_SECONDS" && n === 0) return "0 시간 제한 없음";
+  if (specs[key]?.toggle) return n ? "켜짐" : "꺼짐";
+  if (key === "CONTACT_PREFERENCE") {
+    if (n === 0) return "0 중립";
+    return n < 0 ? n + " 혼자" : "+" + n + " 교류";
+  }
+  return String(n);
+}
+// 숫자 입력란에서 붙여 넣은 ‘−’가 사라지면 선호 방향이 뒤집힌다.
+function preferenceValue(input) {
+  const text = input.value.trim().replace(/^−/, "-");
+  return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text) ? Number(text) : NaN;
+}
 function changeText(entry) {
   return Object.entries(entry.changes).map(([key, pair]) =>
-    (specs[key]?.label || key) + " " + pair.join(" → ")).join(" · ");
+    (specs[key]?.label || key) + " " + pair.map(n => settingText(key, n)).join(" → ")).join(" · ");
 }
 function draftSettings() {
   const values = {};
   for (const [key, input] of inputs) {
-    const n = input.valueAsNumber;
+    const n = key === "CONTACT_PREFERENCE" ? preferenceValue(input)
+      : specs[key].toggle ? Number(input.checked) : input.valueAsNumber;
     if (n !== specs[key].default) values[key] = n;
   }
   return values;
@@ -22,10 +39,22 @@ function sameSettings(a, b) {
 }
 function loadSettings(values) {
   baseSettings = appliedSettings;
-  for (const [key, input] of inputs) input.value = settingValue(key, values);
+  for (const [key, input] of inputs) {
+    const n = settingValue(key, values);
+    if (specs[key].toggle) input.checked = Boolean(n);
+    else input.value = n;
+  }
   updateExamples();
 }
 function updateExamples() {
+  const preference = inputs.get("CONTACT_PREFERENCE");
+  if (preference) {
+    const n = preferenceValue(preference), { min, max } = specs.CONTACT_PREFERENCE;
+    preference.setCustomValidity(n >= min && n <= max ? "" : `${min}부터 ${max} 사이의 숫자를 입력해 주세요.`);
+    for (const pick of preference.parentElement.querySelectorAll("button")) {
+      pick.setAttribute("aria-pressed", String(Number(pick.value) === n));
+    }
+  }
   for (const [key, input] of inputs) {
     const spec = specs[key], n = input.valueAsNumber;
     if (spec.min_nonzero) input.setCustomValidity(n > 0 && n < spec.min_nonzero ? spec.hint : "");
@@ -60,11 +89,19 @@ function buildSettings() {
     const row = node("div", null, "setting");
     const input = node("input");
     input.id = "set-" + key;
-    input.type = "number";
-    input.min = spec.min;
-    input.max = spec.max;
-    input.step = spec.integer ? "1" : "any";
-    input.required = true;
+    if (spec.toggle) {
+      input.type = "checkbox";
+    } else if (key === "CONTACT_PREFERENCE") {
+      input.type = "text";
+      input.inputMode = "decimal";
+      input.required = true;
+    } else {
+      input.type = "number";
+      input.min = spec.min;
+      input.max = spec.max;
+      input.step = spec.integer ? "1" : "any";
+      input.required = true;
+    }
     input.disabled = !!spec.fixed_hint;
     input.setAttribute("aria-describedby", "hint-" + key + " now-" + key);
     const label = node("label", spec.label);
@@ -103,6 +140,20 @@ function buildSettings() {
       }
       row.append(rates);
     }
+    if (key === "CONTACT_PREFERENCE") {
+      const choices = node("div", null, "preferences");
+      for (const n of [spec.min, spec.default, 0, spec.max]) {
+        const pick = node("button", n === spec.default ? n + " 기본" : settingText(key, n));
+        pick.type = "button";
+        pick.value = n;
+        pick.onclick = () => {
+          input.value = pick.value;
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        };
+        choices.append(pick);
+      }
+      row.insertBefore(choices, hint);
+    }
     groups.get(spec.group).append(row);
     inputs.set(key, input);
   }
@@ -138,8 +189,8 @@ function renderRecent(turns) {
     const label = node("label"), input = node("input");
     input.type = "checkbox";
     input.value = index + 1;
-    const text = [`${index + 1}번 · ${turn.time}`, turn.dad && "나 · " + turn.dad,
-      turn.notice || (turn.baby && "Baby · " + turn.baby), turn.thought && "속생각 · " + turn.thought];
+    const text = [`${index + 1}번 · ${activityTime(turn.time, turn.reply_end || turn.reply_time)}`, turn.dad && "나 · " + turn.dad,
+      turn.baby && "Baby · " + turn.baby, turn.notice, turn.thought && "속생각 · " + turn.thought];
     label.append(input, node("span", text.filter(Boolean).join("\n")));
     return label;
   }));
@@ -171,13 +222,25 @@ function renderSettings(data) {
   for (const key of inputs.keys()) {
     const s = specs[key];
     const range = s.min_nonzero ? `0 또는 ${s.min_nonzero}~${s.max}` : `${s.min}~${s.max}`;
-    setText("now-" + key, s.fixed_hint ? `저장된 비중 ${settingValue(key, appliedSettings)}` : `적용 ${settingValue(key, appliedSettings)} · 기본 ${s.default} · 범위 ${range}`);
+    const applied = settingText(key, settingValue(key, appliedSettings));
+    const summary = `적용 ${applied} · 기본 ${settingText(key, s.default)}`;
+    setText("now-" + key, s.fixed_hint ? `저장된 비중 ${applied}` : summary + (s.toggle ? "" : " · 범위 " + range));
   }
   for (const [name, section] of groups) {
     const changed = Object.entries(specs).filter(([key, s]) =>
       s.group === name && !s.fixed_hint && settingValue(key, appliedSettings) !== s.default).length;
     const summary = section.querySelector("summary");
-    const label = changed ? `${name} · 기본값과 다른 항목 ${changed}개` : name;
+    let label = changed ? `${name} · 기본값과 다른 항목 ${changed}개` : name;
+    if (name === specs.RECENT_STEP_LIMIT?.group && changed) {
+      const steps = settingValue("RECENT_STEP_LIMIT", appliedSettings);
+      const seconds = settingValue("RECENT_ACTIVITY_SECONDS", appliedSettings);
+      label = name + (steps ? ` · ${steps}단계 · ${seconds ? seconds + "초" : "시간 제한 없음"}` : " · 끔");
+    }
+    if (name === specs.CONTACT_PREFERENCE?.group) {
+      label = name + " · " + settingText("CONTACT_PREFERENCE", settingValue("CONTACT_PREFERENCE", appliedSettings));
+      if (appliedSettings.CONTACT_PREFERENCE_IN_PROMPT === 0) label += " · 가림";
+      if (appliedSettings.CHAT_PRESENCE_IN_PROMPT === 0) label += " · 대화창 상태 끔";
+    }
     if (summary.textContent !== label) summary.textContent = label;
   }
   const speed = settingValue("SLEEP_SPEED", appliedSettings);

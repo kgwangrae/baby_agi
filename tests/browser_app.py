@@ -43,20 +43,75 @@ class LocalWindow(unittest.TestCase):
 
     def ollama(self, server, method, path, body=None, **kwargs):
         if path == "/api/tags":
-            return {"models": [{"name": name, "details": {"format": "gguf"}} for name in self.tags]}
+            return {"models": [{"name": name, "digest": name, "details": {"format": "gguf"}} for name in self.tags]}
+        if path == "/api/delete" and method == "DELETE":
+            self.tags.remove(body["model"])
+            return True
         return {"capabilities": ["completion"]}
 
 
 class StorageScreenTests(LocalWindow):
+    def test_model_files_need_confirmation_and_ocr_keeps_observation_off(self):
+        page = self.page
+        page.click("#inspect")
+        page.click("#filePanel summary")
+        with patch("web.session.subprocess.Popen") as child:
+            child.return_value.__enter__.return_value.returncode = 0
+            page.click("#prepareEmbedding")
+            page.click("#back")
+            child.assert_not_called()
+            page.click("#prepareVision")
+            page.click("#confirm")
+            expect(page.locator("#modelInstallNote")).to_contain_text("시각 모델 준비 완료")
+            self.assertEqual(child.call_args.args[0][-1], "vision")
+        page.click("#switchVision")
+        expect(page.locator("#visionMode")).to_contain_text("OCR)만")
+        expect(page.locator("#observe")).not_to_be_checked()
+        self.assertEqual(self.session.requested_model()["vision"], "ocr")
+        page.click("#switchVision")
+        expect(page.locator("#switchVision")).to_have_text("OCR만 사용")
+        self.assertNotIn("vision", self.session.requested_model())
+
+    def test_delete_uses_the_confirmed_tag_only_and_refreshes_other_tabs(self):
+        page = self.page
+        other = page.context.new_page()
+        other.goto(page.url)
+        tag = self.tags[0]
+        Path("runtime_state.json").write_text(json.dumps({
+            "model_info": tag, "model_choices": {"on": tag, "off": tag}
+        }), encoding="utf-8")
+        self.session.reload_saved_state()
+        for tab in (page, other):
+            tab.click("#inspect")
+            tab.click("#modelPanel summary")
+            tab.select_option("#modelSlot", "on")
+            expect(tab.locator("#modelMeta")).to_contain_text("설치됨")
+        page.click("#deleteModel")
+        expect(page.locator("#detail")).to_contain_text(tag)
+        page.click("#back")
+        self.assertIn(tag, self.tags)
+        page.click("#deleteModel")
+        page.click("#confirm")
+        for tab in (page, other):
+            expect(tab.locator("#modelMeta")).to_contain_text("미설치")
+            expect(tab.locator("#modelInfo")).to_contain_text("지난 실행의 추론 모델")
+        self.assertEqual(Session().model_choices, {"on": "", "off": ""})
+        self.assertEqual(self.tags, [model_profiles.MODELS[14]])
+
     def test_recent_selection_follows_the_preview_and_does_not_delete_turns(self):
         page = self.page
         source = Path("recent_context.json")
         expect(page.locator("#recentExperiment")).to_be_hidden()
-        turns = [dict(dad="가람은 12월부터 원", thought="<b>단위</b>"), dict(dad="요일", baby="월요일")]
+        turns = [
+            dict(dad="가람은 12월부터 원", thought="<b>단위</b>"),
+            dict(dad="요일", baby="확인할게요.\n월요일", notice="중단 요청", time="2026-12-20 23:59:00",
+                 reply_time="2026-12-20 23:59:33", reply_end="2026-12-21 00:00:08"),
+        ]
         source.write_text(json.dumps(turns), encoding="utf-8")
         self.session.reload_saved_state()
         page.click("#recentExperiment summary")
         expect(page.locator("#recentTurns")).to_contain_text("<b>단위</b>")
+        expect(page.locator("#recentTurns")).to_contain_text("Baby · 확인할게요. 월요일 중단 요청")
         page.check("#omitAll")
         expect(page.locator("#recentExperiment summary")).to_contain_text("2/2")
         page.locator("#recentTurns input").last.uncheck()
@@ -76,6 +131,105 @@ class StorageScreenTests(LocalWindow):
         self.assertTrue(self.session.start_requested.wait(5))
         self.assertEqual(self.session.recent_selection.omitted, (2,))
         self.assertEqual(json.loads(source.read_bytes()), turns[::-1])
+        self.session.report("history", self.session.recent_selection.turns)
+        self.session.report("state", dict(body_state={}, eyes_enabled=False))
+        expect(page.locator(".user time").first).to_have_text("23:59")
+        stamp = page.locator(".baby time")
+        expect(stamp).to_have_text("23:59:33 ~ 00:00:08")
+        expect(stamp).to_have_attribute("title", "2026-12-20 23:59:33 ~ 2026-12-21 00:00:08")
+
+    def test_batch_groups_shards_skips_conflicts_and_preserves_selection_on_partial_failure(self):
+        page = self.page
+        page.click("#inspect")
+        page.click("#modelPanel summary")
+        page.select_option("#modelChoice", "+")
+        page.click("#applyModel")
+        created = []
+
+        def respond(server, method, path, body=None, **kwargs):
+            if path == "/api/create":
+                created.append(body)
+                if body["model"] == "baby-large:latest":
+                    raise ValueError("지원하지 않는 모델")
+                self.tags.append(body["model"])
+                return {"status": "success"}
+            return True if path.startswith("/api/blobs/") else self.ollama(server, method, path, body)
+
+        names = ["large.gguf", "other-00002-of-00002.gguf", "small (1).gguf",
+                 "other-00001-of-00002.gguf", "missing-00002-of-00002.gguf", "model.safetensors"]
+        with patch("web.gguf.request", side_effect=respond):
+            page.set_input_files("#modelFiles", [
+                dict(name=name, mimeType="application/octet-stream", buffer=b"GGUF" + bytes([i]) * 48)
+                for i, name in enumerate(names)
+            ])
+            expect(page.locator("#importList")).to_contain_text("분할 파일")
+            expect(page.locator("#modelError")).to_contain_text("Safetensors")
+            page.fill("#modelAlias2", "other")
+            expect(page.locator("#useModel")).to_have_text("2개 등록")
+            page.fill("#modelAlias2", "small")
+            expect(page.locator("#useModel")).to_have_text("3개 등록")
+            page.click("#useModel")
+            expect(page.locator("#importList")).to_contain_text("지원하지 않는 모델")
+            expect(page.locator("#importList").get_by_text("등록 완료", exact=True)).to_have_count(2)
+            self.assertEqual([item["model"] for item in created],
+                             ["baby-large:latest", "baby-other:latest", "baby-small:latest"])
+            self.assertEqual(set(created[1]["files"]), {names[1], names[3]})
+            self.assertIsNone(self.session.requested_model())
+            page.fill("#modelAlias", "retry")
+            page.click("#useModel")
+            expect(page.locator("#importList").get_by_text("등록 완료", exact=True)).to_have_count(3)
+            self.assertEqual(len(created), 4)
+            self.assertIsNone(self.session.requested_model())
+            page.click("#closeModel")
+            expect(page.locator('#modelChoice option[value="baby-other:latest"]')).to_have_count(1)
+
+    def test_safetensors_folder_sends_only_model_files(self):
+        page = self.page
+        page.click("#inspect")
+        page.click("#modelPanel summary")
+        page.select_option("#modelChoice", "+")
+        page.click("#applyModel")
+        root = Path("tiny-model")
+        root.mkdir()
+        (root / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+        (root / "config.json").write_text("{}", encoding="utf-8")
+        (root / "private.txt").write_text("private", encoding="utf-8")
+        (root / "nested").mkdir()
+        (root / "nested/tokenizer.json").write_text("{}", encoding="utf-8")
+        page.set_input_files("#modelFolder", str(root.resolve()))
+        expect(page.locator("#importList")).to_contain_text("토크나이저")
+        expect(page.locator("#useModel")).to_be_disabled()
+        (root / "tokenizer.json").write_text("{}", encoding="utf-8")
+        created = []
+
+        def respond(server, method, path, body=None, **kwargs):
+            if path == "/api/create":
+                created.append(body)
+                self.tags.append(body["model"])
+                return {"status": "success"}
+            if path == "/api/tags":
+                data = self.ollama(server, method, path)
+                for row in data["models"]:
+                    if row["name"] == "baby-tiny-model:latest":
+                        row["details"]["format"] = "safetensors"
+                return data
+            return True if path.startswith("/api/blobs/") else self.ollama(server, method, path, body)
+
+        with patch("web.gguf.request", side_effect=respond):
+            index = root / "model.safetensors.index.json"
+            index.write_text(json.dumps({"weight_map": {"v": "missing.safetensors"}}), encoding="utf-8")
+            page.set_input_files("#modelFolder", str(root.resolve()))
+            page.click("#useModel")
+            expect(page.locator("#importList")).to_contain_text("색인과 실제 조각")
+            self.assertFalse(created)
+            index.write_text(json.dumps({"weight_map": {"v": "model.safetensors"}}), encoding="utf-8")
+            with page.expect_file_chooser() as picker:
+                page.click("#pickFolder")
+            picker.value.set_files(str(root.resolve()))
+            page.click("#useModel")
+            expect(page.locator("#modelDialog")).not_to_be_visible()
+            self.assertEqual(set(created[0]["files"]), {"model.safetensors", index.name, "config.json", "tokenizer.json"})
+            self.assertEqual(self.session.requested_model()["off"], "baby-tiny-model:latest")
 
     def test_gguf_registration_applies_to_the_shown_screen_state_and_the_default_can_return(self):
         page = self.page
@@ -100,12 +254,12 @@ class StorageScreenTests(LocalWindow):
             # 시작 전에는 ‘시작할 때 화면 관찰 켜기’를 따른다. 꺼 둔 상태이므로 끌 때 쓸 모델을 고른다.
             expect(page.locator("#modelSlot")).to_have_value("off")
             page.select_option("#modelChoice", "+")
-            expect(page.locator("#applyModel")).to_have_text("GGUF 파일 등록…")
+            expect(page.locator("#applyModel")).to_have_text("모델 등록…")
             page.click("#applyModel")
-            expect(page.locator("#modelPolicy")).to_contain_text("끌 때")
             page.set_input_files("#modelFiles", parts[:1])
-            page.click("#useModel")
-            expect(page.locator("#modelError")).to_contain_text("분할 파일")
+            expect(page.locator("#modelPolicy")).to_contain_text("끌 때")
+            expect(page.locator("#useModel")).to_be_disabled()
+            expect(page.locator("#importList")).to_contain_text("분할 파일")
             expect(page.locator("#modelDialog")).to_be_visible()
             self.assertFalse(requests)
             page.set_input_files("#modelFiles", parts)
@@ -116,7 +270,7 @@ class StorageScreenTests(LocalWindow):
                 page.click("#closeModel")
                 expect(page.locator("#applyModel")).to_be_disabled()
                 page.click("#quit")
-                expect(page.locator("#detail")).to_contain_text("GGUF 등록이 중단")
+                expect(page.locator("#detail")).to_contain_text("모델 등록이 중단")
                 page.click("#back")
             finally:
                 resume.set()
@@ -131,8 +285,8 @@ class StorageScreenTests(LocalWindow):
             page.select_option("#modelChoice", "+")
             page.click("#applyModel")
             page.set_input_files("#modelFiles", parts)
-            page.click("#useModel")
-            expect(page.locator("#modelError")).to_contain_text("이미 있어요")
+            expect(page.locator("#useModel")).to_be_disabled()
+            expect(page.locator("#importList")).to_contain_text("이미 있어요")
             self.assertEqual(page.locator("#modelFiles").evaluate("e => e.files.length"), 2)
             self.assertEqual(len(requests), 1)
             # 등록하지 않고 닫으면 요청해 둔 모델을 다시 보여 준다.
@@ -371,12 +525,17 @@ class BrowserAppTests(LocalWindow):
         self.assertEqual(downloads, [exaone])
         self.assertEqual(self.session.requested_model(), {"on": exaone, "off": ""})
         expect(apply).to_be_disabled()
+        self.session.report("state", dict(body_state=body, eyes_enabled=True, model_info=exaone))
         self.session.report("model_done", {"on": exaone, "off": ""})
         expect(choice.locator("option:checked")).to_have_text("EXAONE 3.5 7.8B")
         expect(page.locator("#modelMeta")).to_contain_text("설치됨")
         expect(apply).to_have_text("적용")
         expect(apply).to_be_disabled()
 
+        # 전환 확인이 실패해 기본 모델로 돌아간 경우에만 같은 선택을 다시 적용할 수 있다.
+        self.session.report("state", dict(body_state=body, eyes_enabled=True, model_info=small, automatic_model=True))
+        expect(apply).to_have_text("다시 적용")
+        expect(apply).to_be_enabled()
         page.select_option("#modelSlot", "off")
         expect(choice).to_have_value("")
         expect(choice.locator("option").first).to_have_text("Qwen2.5 14B · 기본")
@@ -486,19 +645,20 @@ class BrowserAppTests(LocalWindow):
         self.session.report("user", "어떤 단위였지?")
         self.session.report("inference", dict(
             index=1, status="ok", assessment=dict(sources=[{}]),
-            social_need_in_prompt=False, prior_same_thoughts=3, repetition_in_prompt=False,
+            contact_preference_in_prompt=False, contact_preference=0,
+            burden=0.5,
             prompt_tokens=1234, cached_tokens=920, prompt_ns=23500000, generation_ns=140000000,
             memories=[dict(storage="cold", text="cold", embedding_mode="split", embedding_chunks=3),
                       dict(storage="hot", text="hot"), dict(storage="diary", text="diary")],
-            context_sources=["recent", "facts"], initial_context=dict(recent="앞 대화", facts="단위"),
+            recent_count=1, context_sources=["recent", "facts"], initial_context=dict(recent="앞 대화", facts="단위"),
         ))
         self.session.report("baby", "확인했어.")
         page.click("#thread button")
-        for label in ("사건 기억(단기) 1건", "장기 보관 기억 1건", "정서 기억 1건", "일기 본문 1건", "최근 대화", "사실 수첩"):
+        for label in ("사건 기억(단기) 1건", "장기 보관 기억 1건", "정서 기억 1건", "일기 본문 1건", "최근 대화 1건", "사실 수첩"):
             expect(page.locator(".memoryTags")).to_contain_text(label)
         page.click(".inference summary")
-        expect(page.locator(".inference")).to_contain_text("같은 문장 3회 연속 · 횟수 가림")
-        expect(page.locator(".inference")).to_contain_text("교류 필요도 입력")
+        expect(page.locator(".inference")).to_contain_text("0.50")
+        expect(page.locator(".inference")).to_contain_text("0 중립 · 추론에서 가림")
         expect(page.locator(".inference")).to_contain_text("입력 재사용 920")
         expect(page.locator(".inference")).to_contain_text("입력 처리 23.5ms · 생성 140ms")
         page.get_by_role("button", name="사건 기억·일기·메모 3건 보기").click()
@@ -627,6 +787,16 @@ class BrowserAppTests(LocalWindow):
         expect(page.locator("#fields details[open]")).to_have_count(0)
         page.locator("#fields summary").filter(has_text="수면").click()
         page.get_by_text("20배", exact=True).click()
+        recent = page.locator("#fields summary").filter(has_text="최근 생각")
+        recent.click()
+        count = page.locator("#set-RECENT_STEP_LIMIT")
+        count.fill("1.5")
+        page.click("#apply")
+        expect(count).to_be_focused()
+        self.assertIsNone(self.session.requested_settings())
+        count.fill("2")
+        page.locator("#set-RECENT_ACTIVITY_SECONDS").fill("0")
+        recent.click()
         limits = page.locator("#fields summary").filter(has_text="한 작업의 추론 한도")
         limits.click()
         page.locator("#set-MAX_REASONING_CALLS").fill("4")
@@ -642,18 +812,19 @@ class BrowserAppTests(LocalWindow):
         page.locator("#set-NUM_CTX").fill("8192")
         page.locator("#set-REQ_TIMEOUT").fill("90")
         page.locator("#set-COMPRESS_TIMEOUT").fill("60")
-        thinking = page.locator("#fields summary").filter(has_text="사고와 피로")
-        thinking.click()
-        page.locator("#set-REPETITION_IN_PROMPT").fill("0")
-        thinking.click()
-        social = page.locator("#fields summary").filter(has_text="교류 필요도")
+        social = page.locator("#fields summary").filter(has_text="교류 선호도")
         social.click()
-        field = page.locator("#set-SOCIAL_NEED_IN_PROMPT")
-        field.fill("0.5")
+        field = page.locator("#set-CONTACT_PREFERENCE_IN_PROMPT")
+        expect(field).to_be_checked()
+        field.press("Space")
+        preference = page.locator("#set-CONTACT_PREFERENCE")
+        expect(preference).to_have_value("-0.2")
+        preference.fill("-1.1")
         page.click("#apply")
-        expect(field).to_be_focused()
+        expect(preference).to_be_focused()
         self.assertIsNone(self.session.requested_settings())
-        field.fill("0")
+        page.get_by_role("button", name="0 중립").click()
+        expect(preference).to_have_value("0")
         social.click()
         page.click("#apply")
         expect(page.locator("#settingsNote")).to_contain_text("작업이 끝나면")
@@ -661,9 +832,10 @@ class BrowserAppTests(LocalWindow):
         self.assertEqual(values, {
             "SLEEP_SPEED": 20, "NUM_CTX": 8192, "REQ_TIMEOUT": 90, "COMPRESS_TIMEOUT": 60,
             "MAX_REASONING_CALLS": 4, "MAX_TURN_SECONDS": 40, "MAX_CALL_TOKENS": 512,
-            "SOCIAL_NEED_IN_PROMPT": 0, "REPETITION_IN_PROMPT": 0,
+            "RECENT_STEP_LIMIT": 2, "RECENT_ACTIVITY_SECONDS": 0,
+            "CONTACT_PREFERENCE": 0, "CONTACT_PREFERENCE_IN_PROMPT": 0,
         })
-        self.assertFalse(self.session.has_pending_input())
+        self.assertFalse(self.session.interruption(autonomous=False))
         self.session.report("state", dict(body_state=body, eyes_enabled=False, settings=values))
         self.session.report("settings_done", "")
         expect(page.locator("#now-SLEEP_SPEED")).to_contain_text("적용 20")
@@ -671,12 +843,74 @@ class BrowserAppTests(LocalWindow):
         expect(page.locator("#fields summary").filter(has_text="모델 입력과 대기")).to_contain_text("기본값과 다른 항목 3개")
         expect(page.locator("#now-NUM_CTX")).to_contain_text("적용 8192")
         expect(limits).to_contain_text("기본값과 다른 항목 3개")
-        expect(social).to_contain_text("기본값과 다른 항목 1개")
-        expect(thinking).to_contain_text("기본값과 다른 항목 1개")
+        expect(recent).to_contain_text("2단계 · 시간 제한 없음")
+        expect(social).to_contain_text("교류 선호도 · 0 중립 · 가림")
+        expect(page.locator("#now-CONTACT_PREFERENCE_IN_PROMPT")).to_contain_text("적용 꺼짐")
+        expect(page.locator("#now-CONTACT_PREFERENCE")).to_contain_text("적용 0")
+        social.click()
+        page.get_by_role("button", name="-1 혼자").click()
+        expect(preference).to_have_value("-1")
+        page.click("#revert")
+        expect(preference).to_have_value("0")
+        expect(field).not_to_be_checked()
         page.click("#defaults")
+        expect(preference).to_have_value("-0.2")
+        expect(field).to_be_checked()
         page.click("#apply")
         expect(page.locator("#settingsNote")).to_contain_text("작업이 끝나면")
         self.assertEqual(self.session.requested_settings(), {})
+
+    def test_preference_preserves_minus_sign_and_returns_to_neutral_without_resetting_other_settings(self):
+        self.session.report("controls", controls(None, None, None, None, None)[1])
+        state = dict(body_state=dict(asleep=False, sleep_source=""), eyes_enabled=False)
+        self.session.report("state", dict(state, settings={"CONTACT_PREFERENCE_IN_PROMPT": 0}))
+        page = self.page
+        page.set_viewport_size(dict(width=320, height=720))
+        page.click("#inspect")
+        page.click('[data-view="experiment"]')
+        social = page.locator("#fields summary").filter(has_text="교류 선호도")
+        social.click()
+        field = page.locator("#set-CONTACT_PREFERENCE")
+        field.fill("")
+        page.click("#apply")
+        expect(field).to_be_focused()
+        self.assertIsNone(self.session.requested_settings())
+        page.keyboard.insert_text("−0.6")
+        page.click("#apply")
+        settings = self.session.requested_settings()
+        self.assertEqual(settings, {"CONTACT_PREFERENCE": -0.6, "CONTACT_PREFERENCE_IN_PROMPT": 0})
+        self.session.report("state", dict(state, settings=settings))
+        self.session.report("settings_done", "")
+        expect(page.locator("#now-CONTACT_PREFERENCE")).to_contain_text("-0.6 혼자")
+        expect(social).to_contain_text("-0.6 혼자 · 가림")
+        expect(page.locator("#meters")).not_to_contain_text("교류")
+        page.get_by_role("button", name="+1 교류").click()
+        expect(field).to_have_value("1")
+        page.get_by_role("button", name="0 중립").click()
+        expect(field).to_have_value("0")
+        page.click("#apply")
+        settings = self.session.requested_settings()
+        self.assertEqual(settings, {"CONTACT_PREFERENCE": 0, "CONTACT_PREFERENCE_IN_PROMPT": 0})
+        self.session.report("state", dict(state, settings=settings))
+        self.session.report("settings_done", "")
+        expect(social).to_contain_text("0 중립 · 가림")
+        page.get_by_role("button", name="-0.2 기본").click()
+        page.click("#apply")
+        self.assertEqual(self.session.requested_settings(), {"CONTACT_PREFERENCE_IN_PROMPT": 0})
+
+    def test_chat_presence_does_not_send_the_draft_or_queue_a_message(self):
+        page = self.page
+        draft = "아직 보내지 않은 질문"
+        with page.expect_response(lambda res: res.url.endswith("/state")
+                                  and res.request.post_data_json.get("presence") == "typing") as response:
+            page.fill("#message", draft)
+        self.assertNotIn(draft, json.dumps(response.value.request.post_data_json, ensure_ascii=False))
+        self.assertEqual(self.session.chat_presence(), "typing")
+        self.assertFalse(self.session.should_interrupt_idle())
+        page.press("#message", "Enter")
+        expect(page.locator("#message")).to_have_value("")
+        self.assertEqual(self.session.get_and_clear(), draft)
+        self.assertEqual(self.session.chat_presence(), "focused")
 
     def lose_reply_and_reload(self, new_draft: str):
         page = self.page
@@ -710,24 +944,102 @@ class BrowserAppTests(LocalWindow):
     def test_trace_distinguishes_a_dream_seed_and_an_earlier_tool_from_new_searches(self):
         self.session.report("activity", "thought")
         self.session.report("seed", dict(origin="dream", source_ids=["hot:42"], excerpt="우산", cue=""))
-        self.session.report("inference", dict(index=1, status="ok", memories=[]))
+        earlier = "우산을 챙기자. " * 70 + "<b>비가 올 거야.</b>"
+        self.session.report("inference", dict(index=1, status="ok", memories=[], thought=earlier))
+        self.session.report("inference", dict(index=2, status="ok", memories=[], thought="날씨를 떠올리자"))
+        self.session.report("inference", dict(
+            index=3, status="ok", memories=[], thought="우산을 두고 가자", input_time="2026-12-19 23:59:56",
+            recent_steps=[dict(index=1, time="2026-12-19 23:59:59", thought=earlier),
+                          dict(index=2, time="2026-12-20 00:00:04", thought="날씨를 떠올리자", dream_response="비가 와요.")],
+            contact_preference_in_prompt=True, contact_preference=0.731,
+        ))
         self.session.report("finish", dict(origin="dream", reason="answered", calls=12, seconds=1,
-                                           dream_response="우산이 날아가요", finish_only_reason="budget"))
+                                           dream_response="비가 와요.\n우산이 날아가요", finish_only_reason="budget"))
         self.session.action(dict(action="send", id="follow", text="계산을 이어 가자"))
         self.session.get_and_clear()
-        self.session.report("previous_tool", dict(name="calculate_math", status="success", result="84"))
+        self.session.report("previous_tool", dict(name="calculate_math", args={"expression": "7 * 12"},
+                                                   status="success", result="84"))
         self.page.click("#inspect")
         self.page.click('[data-view="trace"]')
         expect(self.page.locator("#thread")).not_to_contain_text("우산이 날아가요")
         self.page.get_by_text("꿈속에서 한 말", exact=True).click()
-        expect(self.page.get_by_text("우산이 날아가요", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("비가 와요. 우산이 날아가요", exact=True)).to_be_visible()
         expect(self.page.get_by_text("호출 횟수나 토큰 한도 때문에 이번 추론에서 마치도록 요청했어요.",
                                      exact=True)).to_be_visible()
         self.page.get_by_text("꿈의 단서", exact=True).click()
         expect(self.page.get_by_text("hot:42", exact=True)).to_be_visible()
+        third = self.page.locator('.inference[data-index="3"]')
+        expect(third.locator(".memoryTags")).to_contain_text("앞선 단계 2개")
+        third.locator("summary").click()
+        expect(third).to_contain_text("+0.731 교류 · 추론에 전달")
+        expect(third).to_contain_text("2026-12-19 23:59:56")
+        history = third.get_by_role("button", name="앞선 단계 보기")
+        history.click()
+        expect(self.page.locator("#readerTitle")).to_have_text("추론 3에 보낸 앞선 단계")
+        expect(self.page.locator("#readerBody b")).to_have_text([
+            "2026-12-19 23:59:59 · 추론 1 · 더 생각하기", "2026-12-20 00:00:04 · 추론 2", "속생각", "꿈속에서 한 말",
+        ])
+        expect(self.page.locator("#readerBody")).to_contain_text("비가 와요.")
+        expect(self.page.locator("#readerBody")).to_contain_text(earlier)
+        expect(self.page.locator("#readerBody")).to_contain_text("날씨를 떠올리자")
+        expect(self.page.locator("#readerBody")).not_to_contain_text("우산을 두고 가자")
+        self.page.keyboard.press("Escape")
+        expect(history).to_be_focused()
         self.page.get_by_text("이전 작업에서 넘겨받은 결과", exact=False).first.click()
+        expect(self.page.get_by_text("7 * 12", exact=True)).to_be_visible()
         expect(self.page.get_by_text("84", exact=True)).to_be_visible()
         expect(self.page.locator("#events")).not_to_contain_text("기억 0건")
+
+    def test_trace_pairs_each_input_and_result_even_when_thoughts_are_hidden(self):
+        calculation = dict(name="calculate_math", args={"expression": "5 - 1"}, status="success", result="4")
+        self.session.report("inference", dict(index=5, status="ok", memories=[], recent_steps=[
+            dict(index=1, end_index=2, tool_result=calculation),
+            dict(index=3, thought="지난 조건이 궁금하다", lookup=dict(query="지난 조건", status="empty")),
+            dict(index=4, thought="새 식을 확인하자", tool_result=dict(
+                name="calculate_math", args={"expression": "6 / 2"}, status="completed", result="3")),
+        ]))
+        self.session.report("stopped", dict(reason="interrupted", interruption="cancel", tools=[
+            calculation, calculation, dict(name="calculate_math", status="blocked"),
+        ]))
+        expect(self.page.locator("#thread")).to_contain_text("계산기 · 실행 완료 2회")
+        expect(self.page.locator("#thread")).to_contain_text("계산기 · 미실행")
+        self.page.click("#thread button")
+        expect(self.page.locator(".memoryTags")).to_contain_text("앞선 단계 4개")
+        self.page.locator(".inference summary").click()
+        self.page.get_by_role("button", name="앞선 단계 보기").click()
+        expect(self.page.locator("#readerBody > .value > b")).to_have_text(["추론 1~2", "추론 3", "추론 4"])
+        rows = self.page.locator("#readerBody > .value > .value")
+        expect(rows.nth(0)).not_to_contain_text("속생각")
+        for index, labels in enumerate([
+            ("계산기 · 실행 완료", "5 - 1", "4"),
+            ("지난 조건이 궁금하다", "기억 추가 조회 · 결과 없음", "지난 조건"),
+            ("새 식을 확인하자", "계산기 · 실행 완료", "6 / 2", "3"),
+        ]):
+            for label in labels:
+                expect(rows.nth(index).get_by_text(label, exact=True)).to_be_visible()
+
+    def test_digest_distinguishes_candidates_from_completed_archives(self):
+        self.session.report("activity", "digest")
+        self.session.report("digest_result", dict(scanned=30, candidates=3, changed=0))
+        self.session.report("activity", "digest")
+        self.session.report("digest_result", dict(
+            resumed=True, source_ids=["a", "b"], id="mem_retry", archive_excerpt="이미 저장한 요약",
+        ))
+        self.session.report("activity", "digest")
+        self.session.report("digest_result", dict(
+            scanned=31, candidates=4, changed=3, source_ids=["a", "b", "c"], id="mem_group",
+            archive_excerpt="새 단위는 <원>이다.",
+        ))
+        page = self.page
+        page.click("#inspect")
+        page.click('[data-view="trace"]')
+        page.get_by_text("기억 정리 · 새로 보관한 기억 없음", exact=True).click()
+        pending = page.locator("#events section").filter(has_text="새로 보관한 기억 없음")
+        expect(pending.get_by_text("3", exact=True)).to_be_visible()
+        page.get_by_text("기억 정리 · 중단된 보관 마무리", exact=True).click()
+        expect(page.get_by_text("이미 저장한 요약", exact=True)).to_be_visible()
+        page.get_by_text("기억 정리 · 3건을 1건으로 요약", exact=True).click()
+        expect(page.get_by_text("새 단위는 <원>이다.", exact=True)).to_be_visible()
 
     def test_review_shows_which_interpretation_and_evidence_survived(self):
         self.session.report("activity", "cold_review")
@@ -798,6 +1110,7 @@ class BrowserAppTests(LocalWindow):
         button = first.get_by_role("button", name="상태 변화 보기")
         button.click()
         expect(page.get_by_role("row", name="유쾌도 0.1 0.25", exact=True)).to_be_visible()
+        expect(page.get_by_role("row", name="모델이 보고한 부담 0.10 0.20", exact=True)).to_be_visible()
         expect(page.get_by_role("row", name="피로 0.3 0.32", exact=True)).to_be_visible()
         expect(page.locator("#readerBody")).to_contain_text("내부 정서 차이 0.4133")
         expect(page.locator("#readerBody")).to_contain_text("새 외부 경험으로 정서 기억에 저장하지 않아요")
@@ -806,9 +1119,9 @@ class BrowserAppTests(LocalWindow):
         expect(page.get_by_role("row", name="생각 직전 정서 0.04 0 0", exact=True)).to_be_visible()
         page.set_viewport_size(dict(width=320, height=780))
         self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
-        self.session.report("inference", dict(index=2, status="ok", memories=[], thought="계산기를 쓰자"))
+        self.session.report("inference", dict(index=2, status="ok", memories=[], thought=""))
         self.session.report("thought_assessment", dict(
-            index=2, assessment={}, skipped="tool_pending",
+            index=2, assessment={}, skipped="no_thought",
             body_before=dict(fatigue=0.32), body_after=dict(fatigue=0.34), burden_before=0.2, burden=0.1,
         ))
         expect(page.locator('.inference[data-index="2"] .thoughtState')).to_have_count(1)
@@ -819,7 +1132,7 @@ class BrowserAppTests(LocalWindow):
         second = page.locator('.inference[data-index="2"]')
         second.locator("summary").click()
         second.get_by_role("button", name="상태 변화 보기").click()
-        expect(page.locator("#readerBody")).to_contain_text("도구 결과를 기다리는 단계")
+        expect(page.locator("#readerBody")).to_contain_text("새 속생각이 없어")
         expect(page.locator("#readerBody")).not_to_contain_text("내부 정서 차이")
         page.keyboard.press("Escape")
         page.reload()
@@ -869,14 +1182,21 @@ class BrowserAppTests(LocalWindow):
 
     def test_quiet_turn_links_to_the_records_used_before_the_notepad_changed(self):
         self.session.report("user", "가람의 단위는?")
+        earlier = dict(origin="recall", time="2026-12-20 14:05:23", end_time="2026-12-20 14:05:27",
+                       index=3, end_index=4, thought="본표와 부록",
+                       unsent_draft="단위가 달라요", ended_by="input")
         self.session.report("inference", dict(
             index=1, status="ok", memories=[],
             burden=0.37, prediction=dict(JOY=0, SAD=0, ANG=0),
-            initial_context=dict(recent="지난 교정", facts="가람은 천 원", cue="", experience={}),
+            recent_count=1, context_sources=["recent", "activity", "facts"], initial_context=dict(
+                recent="지난 교정", facts="가람은 천 원", cue="", experience={},
+                activity=[dict(origin="recall", time="14:05:00", index=2, thought="첫 단서"), earlier],
+            ),
         ))
         self.session.report("tool", dict(name="write_fact", status="success", args={}, result="가람은 원"))
         self.session.report("inference", dict(index=2, status="ok", memories=[], finish_only_reason="rest",
-                                              context_sources=["facts"], prediction_target="user", prediction_issue="omitted"))
+                                              recent_count=1, context_sources=["recent", "activity", "facts"],
+                                              earlier_activity=[earlier], prediction_target="user", prediction_issue="omitted"))
         self.session.report("quiet", "이번에는 답하지 않았어요.")
         self.page.click("#thread button")
         self.page.get_by_text("추론 1", exact=True).click()
@@ -886,9 +1206,22 @@ class BrowserAppTests(LocalWindow):
         expect(self.page.get_by_text("모델이 예측 항목을 생략했어요.", exact=True)).to_be_visible()
         expect(self.page.get_by_text("더 생각할 여력이 부족", exact=False)).to_be_visible()
         expect(self.page.get_by_text("이번 추론에 포함된 사건 기억·일기·메모 0건", exact=True)).to_be_visible()
-        self.page.get_by_text("함께 보낸 대화와 수첩", exact=True).click()
+        self.page.get_by_text("시작할 때 보낸 수첩과 단서", exact=True).click()
         expect(self.page.get_by_text("가람은 천 원", exact=True)).to_be_visible()
-        expect(self.page.get_by_text("지난 교정", exact=True)).to_be_visible()
+        second = self.page.locator('.inference[data-index="2"]')
+        expect(second.locator(".memoryTags")).to_contain_text("최근 대화 1건")
+        second.get_by_role("button", name="최근 대화 보기").click()
+        expect(self.page.locator("#readerTitle")).to_have_text("추론 2에 보낸 최근 대화 1건")
+        expect(self.page.locator("#readerBody")).to_have_text("지난 교정")
+        self.page.press("#reader", "Escape")
+        expect(self.page.locator('.inference[data-index="1"] .memoryTags')).to_contain_text("이전 활동 3건")
+        expect(second.locator(".memoryTags")).to_contain_text("이전 활동 2건")
+        second.get_by_role("button", name="이전 활동 보기").click()
+        expect(self.page.locator("#readerBody")).not_to_contain_text("첫 단서")
+        expect(self.page.get_by_text("2026-12-20 14:05:23 ~ 14:05:27 · 회상 · 추론 3~4", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("본표와 부록", exact=True)).to_be_visible()
+        expect(self.page.get_by_text("단위가 달라요", exact=True)).to_be_visible()
+        expect(self.page.locator("#thread")).not_to_contain_text("단위가 달라요")
 
     def test_follow_live_notes_and_read_long_evidence_while_the_next_step_runs(self):
         page = self.page
@@ -901,8 +1234,11 @@ class BrowserAppTests(LocalWindow):
             prediction=dict(JOY=0, SAD=0, ANG=0), burden=0,
             memories=[dict(text="첫 기록\n" * 100 + "<b>마지막 단서</b>")],
         ))
+        self.session.report("baby", "단위를 볼게요.")
         self.session.report("reasoning", 2)
         page.reload()
+        expect(page.locator("#thread .baby .bubble")).to_have_text(["단위를 볼게요."])
+        expect(page.locator("#cancel")).to_be_visible()
         page.click("#liveTrace")
         expect(page.locator("#stepTime")).to_contain_text("추론 2 진행 중")
         expect(page.locator("#events summary")).to_contain_text("단위를 다시 확인하자")
@@ -912,7 +1248,9 @@ class BrowserAppTests(LocalWindow):
         button.click()
         expect(page.locator("#readerBody")).to_contain_text("<b>마지막 단서</b>")
         page.locator("#readerBody").evaluate("e => e.scrollTop = e.scrollHeight")
-        self.session.report("inference", dict(index=2, status="ok", thought="원으로 옮기자", memories=[]))
+        self.session.report("inference", dict(index=2, status="ok", thought="원으로 옮기자", memories=[],
+                                              recent_steps=[dict(index=1, spoken="단위를 볼게요.")]))
+        self.session.report("baby", "원이에요.")
         self.session.report("finish", dict(origin="user", reason="budget", calls=2, seconds=3.4))
         expect(page.locator(".outcome")).to_contain_text("추론 2회 · 3.4초")
         self.assertGreater(page.locator("#readerBody").evaluate("e => e.scrollTop"), 0)
@@ -921,6 +1259,51 @@ class BrowserAppTests(LocalWindow):
         expect(page.locator("#liveStep")).to_be_hidden()
         expect(page.locator("#events")).to_contain_text("원으로 옮기자")
         expect(page.locator("#thread")).not_to_contain_text("단위를 다시 확인하자")
+        expect(page.locator("#thread .baby .bubble")).to_have_text(["단위를 볼게요.", "원이에요."])
+        page.locator('.inference[data-index="2"] summary').click()
+        page.get_by_role("button", name="앞선 단계 보기").click()
+        expect(page.locator("#readerBody")).to_contain_text("Baby가 한 말")
+        expect(page.locator("#readerBody")).to_contain_text("단위를 볼게요.")
+
+    def test_queued_input_starts_a_separate_turn_after_recall(self):
+        page = self.page
+        self.session.report("activity", "thought")
+        self.session.report("reasoning", 4)
+        expect(page.locator("#activity")).to_contain_text("추론 4 진행 중")
+        page.fill("#message", "얼마야?")
+        page.press("#message", "Enter")
+        expect(page.locator("#queued")).to_contain_text("대기 1건 · 얼마야?")
+        zero = dict(JOY=0, SAD=0, ANG=0)
+        self.session.report("inference", dict(
+            index=4, status="ok", origin="recall", memories=[], recent_count=0, omitted_recent=[1],
+            assessment=dict(kind="internal", expected=zero, estimate=zero, valence=0, arousal=0,
+                            stored=None, error=0, raw_error=0, gaps=zero, sources=[], threshold=0.3,
+                            smoothing_cutoff=0.15, after=dict(label="고요", valence=0, arousal=0, mood=0)),
+        ))
+        self.session.report("finish", dict(origin="recall", reason="interrupted", interruption="input", calls=4, seconds=7))
+        expect(page.locator("#cancel")).to_be_hidden()
+        self.assertTrue(self.session.wait(0))
+        self.session.report("user", self.session.get_and_clear())
+        self.session.report("reasoning", 1)
+        expect(page.locator("#queued")).to_be_empty()
+        expect(page.locator("#cancel")).to_be_visible()
+        page.click("#liveTrace")
+        expect(page.locator("#stepTime")).to_contain_text("작업 2 · 추론 1 진행 중")
+        expect(page.locator("#latestStep")).to_be_hidden()
+        expect(page.locator("#turn-1 .outcome")).to_contain_text("새 입력")
+        page.click("#turn-1 .inference > summary")
+        first = page.locator("#turn-1 .inference")
+        expect(first.locator(".memoryTags")).to_contain_text("최근 대화 0건")
+        expect(first.get_by_role("button", name="최근 대화 보기")).to_have_count(0)
+        expect(first).to_contain_text("첫 질문까지")
+        expect(first).to_contain_text("내부 정서 차이")
+        expect(first).to_contain_text("새 외부 경험으로 학습하지 않아요")
+        expect(first).not_to_contain_text("예측 오차")
+        self.session.report("inference", dict(index=1, status="ok", origin="user", memories=[]))
+        self.session.report("finish", dict(origin="user", reason="answered", calls=1, seconds=1))
+        expect(page.locator("#turn-2 .turn")).to_contain_text("얼마야?")
+        expect(page.locator("#turn-2 .outcome")).to_contain_text("추론 1회")
+        expect(page.locator("#turn-1 .inference")).to_have_count(1)
 
     def test_stop_from_narrow_activity_view_before_first_note(self):
         self.session.action(dict(action="send", id="ask", text="잠깐"))
@@ -931,6 +1314,10 @@ class BrowserAppTests(LocalWindow):
         self.page.click("#stopStep")
         expect(self.page.locator("#stopStep")).to_have_text("중단 요청됨")
         self.assertTrue(self.session.cancellation_requested())
+        self.session.report("finish", dict(origin="user", reason="interrupted", interruption="cancel", calls=1, seconds=7))
+        self.session.report("stopped", dict(reason="interrupted", interruption="cancel", tools=[]))
+        expect(self.page.locator("#turn-1 .outcome")).to_contain_text("중단 요청")
+        expect(self.page.locator("#thread")).to_contain_text("중단 요청")
 
     def test_failure_during_chat_explains_how_to_release_the_running_app(self):
         self.session.report("user", "진행 중이던 질문")
@@ -947,6 +1334,8 @@ class BrowserAppTests(LocalWindow):
         self.session.report("stopped", dict(reason="error", tools=[]))
         self.page.click("#thread button")
         expect(self.page.get_by_text("model missing", exact=True)).to_be_visible()
+        self.session.report("stopped", dict(reason="invalid", detail="답변(response)에 null", tools=[]))
+        expect(self.page.locator("#thread")).to_contain_text("답변(response)에 null")
 
     def test_reading_position_survives_new_activity_in_side_view(self):
         page = self.page

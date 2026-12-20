@@ -130,14 +130,21 @@ class ActivityLog:
                 value = dict(value)
                 memories = value.pop("memories", [])
                 value.pop("initial_context", None)
+                value.pop("earlier_activity", None)
+                # 앞선 추론에 이미 남긴 속생각은 다시 쓰지 않고, 이번 입력에 포함한 번호만 잇는다.
+                if steps := value.pop("recent_steps", None):
+                    value["recent_step_indices"] = [
+                        i for step in steps for i in range(step["index"], step.get("end_index", step["index"]) + 1)
+                    ]
                 sources = [
                     item for item in memories
                     if isinstance(item, dict) and item.get("memory_id")
                 ] if isinstance(memories, list) else []
                 value["memory_ids"] = [item["memory_id"] for item in sources]
                 value["memory_storage"] = [item.get("storage") for item in sources]
-            elif kind == "cold_review_done":
+            elif kind in {"cold_review_done", "digest_result"}:
                 value = {k: v for k, v in value.items() if k not in {
+                    "archive_excerpt",
                     "original_text", "original_excerpt", "evidence_excerpt", "evidence_summary",
                     "review_evidence_excerpt", "review_input",
                 }}

@@ -42,6 +42,7 @@ backup_memory_*.zip
 baby-state_*.zip
 debug_dumps
 activity_logs/
+technical_logs/
 diary/
 chat_log_*.txt
 ai_eye_current_view.jpg

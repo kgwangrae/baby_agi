@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import model_profiles as profiles
 from perception import VisualObserver
-from reasoning import ReasoningEngine
+from reasoning import ReasoningEngine, Stimulus
 
 
 class ModelProfileTests(unittest.TestCase):
@@ -105,7 +105,7 @@ class ModelProfileTests(unittest.TestCase):
                 if request.full_url.endswith("/api/generate"):
                     payload = {"done": True}
                 else:
-                    answer = json.dumps({"response": "확인했어요.", "expect": {"JOY": 0.3, "SAD": 0, "ANG": 0}})
+                    answer = json.dumps({"thought": "확인 결과를 전하자", "response": "확인했어요.", "expect": {"JOY": 0.3, "SAD": 0, "ANG": 0}})
                     content = answer if body.get("format") == "json" else summary
                     payload = {"done": True, "message": {"content": content}}
             return io.BytesIO(json.dumps(payload).encode("utf-8"))
@@ -119,7 +119,7 @@ class ModelProfileTests(unittest.TestCase):
             self.assertIn("14B 설치 필요", notice)
             installed.append(profiles.MODELS[14])
             engine.select_model(False)
-            result = engine.process("", "", [], "질문", "")
+            result = engine.process("", Stimulus("user", "질문"), [])
             self.assertEqual(result.status, "ok", result.error)
             self.assertEqual(result.response_text, "확인했어요.")
             engine.select_model(True)
@@ -159,13 +159,13 @@ class ModelProfileTests(unittest.TestCase):
         def respond(request, data=None, timeout=None):
             body = json.loads(data or request.data)
             sent.append(body)
-            answer = json.dumps({"response": "확인했어요.", "expect": {"JOY": 0.3, "SAD": 0, "ANG": 0}})
+            answer = json.dumps({"thought": "확인 결과를 전하자", "response": "확인했어요.", "expect": {"JOY": 0.3, "SAD": 0, "ANG": 0}})
             content = answer if body.get("format") == "json" else summary
             return io.BytesIO(json.dumps({"done": True, "message": {"content": content}}).encode("utf-8"))
 
         def ask(engine):
             with patch("urllib.request.urlopen", side_effect=respond):
-                self.assertEqual(engine.process("", "", [], "질문", "").status, "ok")
+                self.assertEqual(engine.process("", Stimulus("user", "질문"), []).status, "ok")
                 self.assertEqual(engine.compress_memories("메모"), summary)
 
         with patch.object(profiles, "detect", return_value=profiles.Profile("PC", 7, 14)), \
@@ -267,8 +267,9 @@ class ModelProfileTests(unittest.TestCase):
 
     def test_prepare_skips_installed_tags_and_recognizes_untagged_pins(self):
         os.environ["AGI_OLLAMA_MODEL"] = "custom"
-        with patch("urllib.request.urlopen", return_value=io.StringIO('{"models":[{"name":"custom:latest"}]}')):
-            self.assertEqual(profiles.missing_models()[1], [])
+        for name in ("custom:latest", "custom"):
+            with patch("urllib.request.urlopen", return_value=io.StringIO(json.dumps({"models": [{"name": name}]}))):
+                self.assertEqual(profiles.missing_models()[1], [])
         with patch("urllib.request.urlopen", return_value=io.StringIO('{"models":{}}')):
             with self.assertRaisesRegex(ValueError, "설치 목록"):
                 profiles.missing_models()

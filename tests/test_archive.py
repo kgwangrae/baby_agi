@@ -84,6 +84,21 @@ class ArchiveTests(unittest.TestCase):
         archive.change("all", self.zip)
         self.assertEqual(self.files(), self.baseline)
 
+    def test_old_contact_settings_keep_the_hidden_condition_and_unrelated_data(self):
+        state = json.loads(Path(archive.STATE).read_text(encoding="utf-8"))
+        state["settings"].update(SOCIAL_NEED_HALF_LIFE=600, SOCIAL_RELIEF_FRACTION=0.5,
+                                 SOCIAL_NEED_IN_PROMPT=0, CONTACT_PREFERENCE=-0.6)
+        state["setting_log"].append(dict(time="2026-12-17", changes=dict(SOCIAL_NEED_HALF_LIFE=[7200, 600])))
+        Path(archive.STATE).write_text(json.dumps(state), encoding="utf-8")
+        saved = BytesIO()
+        archive.backup(saved)
+        archive.change("settings")
+        archive.change("settings", saved)
+        restored = Session().state
+        self.assertEqual(restored["settings"], dict(SLEEP_SPEED=5, CONTACT_PREFERENCE_IN_PROMPT=0, CONTACT_PREFERENCE=-0.6))
+        self.assertEqual(restored["setting_log"], state["setting_log"])
+        self.assertEqual(restored["pending_writes"], state["pending_writes"])
+
     def test_bad_upload_and_interrupted_replacement_leave_originals(self):
         for name, payload in (("../data", "x"), ("facts.json", "[]"), ("memory_db/chroma.sqlite3", "broken")):
             bad = BytesIO()

@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
 import time
@@ -37,7 +38,8 @@ class ImportTests(unittest.TestCase):
     def test_split_upload_reuses_blobs_checks_registration_and_keeps_existing_tags(self):
         digests = {key: "sha256:" + sha256(part).hexdigest() for key, part in self.files.items()}
         cached, new = digests.values()
-        uploads, models, creates = [], [], []
+        uploads, models, creates, deletes = [], [], [], []
+        lag = [True]
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -53,13 +55,18 @@ class ImportTests(unittest.TestCase):
                 self.reply(200 if self.path == "/api/blobs/" + cached else 404)
 
             def do_GET(self):
-                self.reply(200, {"models": models})
+                self.reply(200, {"models": [] if models and lag and lag.pop() else models})
+
+            def do_DELETE(self):
+                deletes.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                models.clear()
+                self.reply(200)
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 if self.path == "/api/create":
                     creates.append(json.loads(raw))
-                    models.append({"name": creates[-1]["model"], "details": {"format": "gguf"}})
+                    models.append({"name": creates[-1]["model"], "digest": "original", "details": {"format": "gguf"}})
                     self.reply(200, {"status": "success"})
                 elif self.path == "/api/show":
                     self.reply(200, {"capabilities": ["completion"]})
@@ -84,12 +91,87 @@ class ImportTests(unittest.TestCase):
             self.assertEqual(len(creates), 1)
             self.assertEqual(self.session.requested_model(), {"on": "", "off": name})
 
+            self.session.choose_model("on", name)
+            with self.assertRaisesRegex(ValueError, "바뀌었"):
+                self.session.delete_model(name, "stale")
+            models[0]["remote_host"] = "remote"
+            with self.assertRaisesRegex(ValueError, "바뀌었"):
+                self.session.delete_model(name, "original")
+            del models[0]["remote_host"]
+            self.session.delete_model(name, "original")
+            self.assertEqual(deletes, [("/api/delete", {"model": name})])
+            self.assertEqual(self.session.requested_model(), {"on": "", "off": ""})
+            self.assertFalse(self.session.installing)
+
+    def test_registration_recognizes_an_omitted_latest_tag_before_and_after_upload(self):
+        tag = "baby-qwen-test"
+        self.enterContext(patch.dict(os.environ, AGI_OLLAMA_CHAT_URL=model_profiles.CHAT_URL))
+        with patch.object(gguf, "request") as call, patch.object(gguf, "upload") as upload:
+            call.return_value = {"models": {}}
+            with self.assertRaisesRegex(ValueError, "설치 목록"):
+                self.send(self.files)
+            call.return_value = {"models": [{"model": tag}]}
+            with self.assertRaisesRegex(ValueError, "이미"):
+                self.send(self.files)
+            upload.assert_not_called()
+        with patch.object(gguf, "models", side_effect=[{}, {tag: False}, {}, {}, {tag: True}]), \
+                patch.object(gguf, "request") as call:
+            # 전송 중 같은 이름이 생기면 로컬에서 쓸 수 없는 모델도 덮어쓰지 않는다.
+            call.return_value = True
+            with self.assertRaisesRegex(ValueError, "이미"):
+                self.send(self.files)
+            self.assertFalse(any(c.args[2] == "/api/create" for c in call.call_args_list))
+            call.side_effect = [True, True, {"status": "success"}, {"capabilities": ["completion"]}]
+            self.send(self.files)
+            self.assertEqual(self.session.requested_model()["off"], tag)
+
+    def test_deletion_survives_exit_before_start_without_saving_pending_changes(self):
+        tag = "baby-test:latest"
+        path = Path("runtime_state.json")
+        saved = dict(model_choices=dict(on=tag, off="keep:latest", vision="ocr"),
+                     body_state={"fatigue": 0.2}, last_response="원문", settings={"NUM_CTX": 4096})
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        session = Session()
+        session.choose_model("off")
+        row = {"digest": "original", "details": {"format": "gguf"}}
+        with patch.object(gguf, "inventory", return_value={tag: row}), patch.object(gguf, "request") as call:
+            call.side_effect = ValueError("삭제 실패")
+            with self.assertRaisesRegex(ValueError, "실패"):
+                session.delete_model(tag, "original")
+            self.assertEqual(json.loads(path.read_bytes()), saved)
+            call.side_effect = None
+            session.delete_model(tag, "original")
+        saved["model_choices"]["on"] = ""
+        self.assertEqual(json.loads(path.read_bytes()), saved)
+        self.assertEqual(Session().model_choices, saved["model_choices"])
+        self.assertEqual(session.model_choices["off"], "")
+
+    def test_invalid_safetensors_sets_are_rejected_before_upload(self):
+        support = {"config.json": b"{}", "tokenizer.json": b"{}"}
+        shard = "model-00001-of-00002.safetensors"
+        with patch.object(gguf, "request") as call:
+            for parts in [{shard: b"x", **support}, {"model.safetensors": b"x"},
+                          {"../model.safetensors": b"x", **support},
+                          {"model.safetensors": b"x", "extra.py": b"x", **support},
+                          {"model.safetensors": b"x", "other.gguf": b"GGUF" * 10, **support}]:
+                with self.subTest(parts=parts), self.assertRaises(ValueError):
+                    self.send(parts)
+            call.assert_not_called()
+
+    def test_active_model_cannot_be_deleted_even_when_chosen_automatically(self):
+        self.session.phase = "running"
+        self.session.state["model_info"] = "qwen:latest\nApple"
+        with patch.object(gguf, "request") as call, self.assertRaisesRegex(ValueError, "전환"):
+            self.session.delete_model("qwen:latest", "digest")
+        call.assert_not_called()
+
     def test_selection_requires_local_completion_and_keeps_the_latest_request(self):
         tag = "qwen:latest"
         with patch.dict(os.environ, AGI_OLLAMA_CHAT_URL="http://localhost:11434/api/chat"), \
                 patch.object(model_profiles, "detect", return_value=model_profiles.Profile("Mac", 7, 14)), \
                 patch.object(gguf, "models", return_value={tag: True}), patch.object(gguf, "request") as show:
-            for info in ({"capabilities": ["embedding"]}, {"capabilities": ["completion"], "remote_host": "cloud"}):
+            for info in ({"capabilities": ["embedding"]}, {"capabilities": "no-completion"},
+                         {"capabilities": ["completion"], "remote_host": "cloud"}):
                 show.return_value = info
                 with self.assertRaises(ValueError):
                     self.session.choose_model("on", tag)

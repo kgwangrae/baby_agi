@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 CHAT_URL = "http://localhost:11434/api/chat"
+SHOW_TIMEOUT = 12  # 등록 직후 확인과 실행 시 모델 확인에 같은 시간을 준다.
 MODELS = {size: f"qwen2.5:{size}b-instruct-q4_K_M" for size in (7, 14, 32)}
 DOWNLOAD_GB = {7: 4.7, 14: 9.0, 32: 19.9}
 SLOTS = ("on", "off")  # 화면 관찰을 켤 때와 끌 때. 직접 고른 모델은 상태별로 따로 둔다.
@@ -118,8 +119,9 @@ def installed_models(server: str) -> set[str]:
         entries = json.load(response)["models"]
     if not isinstance(entries, list):
         raise ValueError("모델 목록의 형식이 올바르지 않습니다.")
-    return {str(item.get("name") or item.get("model")).lower() for item in entries
-            if isinstance(item, dict) and not item.get("remote_host") and not item.get("remote_model")}
+    return {installed_name(name) for item in entries
+            if isinstance(item, dict) and not item.get("remote_host") and not item.get("remote_model")
+            and isinstance(name := item.get("name") or item.get("model"), str) and name}
 
 
 def capabilities(server: str, name: str) -> set[str]:
@@ -127,7 +129,7 @@ def capabilities(server: str, name: str) -> set[str]:
     data = json.dumps({"model": name}).encode()
     request = urllib.request.Request(server + "/api/show", data=data, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with urllib.request.urlopen(request, timeout=SHOW_TIMEOUT) as response:
             info = json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404:
@@ -153,7 +155,10 @@ def capabilities(server: str, name: str) -> set[str]:
 def slot_choices(value: object) -> dict[str, str]:
     """저장하거나 요청받은 선택을 켤 때·끌 때 두 칸으로 맞춘다. 빈 값은 장비 기준 선택이다."""
     source = value if isinstance(value, dict) else {}
-    return {slot: source[slot] if isinstance(source.get(slot), str) else "" for slot in SLOTS}
+    choices = {slot: source[slot] if isinstance(source.get(slot), str) else "" for slot in SLOTS}
+    if source.get("vision") == "ocr":
+        choices["vision"] = "ocr"
+    return choices
 
 
 def choice_target(profile: Profile, name: str) -> tuple[str, bool]:

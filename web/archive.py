@@ -14,7 +14,7 @@ import stat
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from experiment import checked, controls
+from experiment import checked, controls, saved_settings
 from notes import load_notes
 from tools import runtime_fields
 from web.records import read_object
@@ -268,7 +268,7 @@ def change(scope, source=None):
             state = read_object(new / STATE)
             if "settings" in selected:
                 _, specs = controls(None, None, None, None, None)
-                checked(state.get("settings", {}), specs)
+                checked(saved_settings(state.get("settings", {})), specs)
             runtime_fields(state, new / STATE)
         originals = {name: Path(name).exists() for name in sorted(names)}
         journal = TRANSACTION / "originals.tmp"

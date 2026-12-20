@@ -57,19 +57,18 @@ const labels = {
   model_read: "결과를 넘긴 뒤 모델 응답을 정상적으로 받았나요?",
   goal: "목표",
   origin: "계기",
+  burden_before: "직전 부담",
   burden: "부담",
   emotion_token: "정서",
   valence: "유쾌도",
   arousal: "각성",
   fatigue: "피로",
-  social_need: "교류 필요도",
   surprise: "예측 오차",
   body_before_reasoning: "추론 전",
   body_after_reasoning: "추론 후",
   memory_id: "기억 ID",
   text: "내용",
   expected_emotions: "정서 예측",
-  writes_before_interruption: "중단 전에 요청한 쓰기",
   JOY: "기쁨",
   SAD: "슬픔",
   ANG: "분노",
@@ -80,12 +79,14 @@ function node(tag, text, cls) {
   if (cls) e.className = cls;
   return e;
 }
+const burdenScore = n => Number.isFinite(n) ? n.toFixed(2) : "보고 없음";
 function value(data) {
   const box = node("div", null, "value");
   if (data && typeof data === "object" && Object.keys(data).length) {
     for (const [k, v] of Object.entries(data)) {
       if (k === "model_read" && !data.tool_result) continue;
-      box.append(node("b", Array.isArray(data) ? Number(k) + 1 : labels[k] || k), value(v));
+      const isBurden = data.body_before_reasoning && (k === "burden" || k === "burden_before");
+      box.append(node("b", Array.isArray(data) ? Number(k) + 1 : labels[k] || k), value(isBurden ? burdenScore(v) : v));
     }
   } else {
     box.textContent =
@@ -151,8 +152,8 @@ async function api(path, data, headers = {}) {
       method: "POST",
       headers: { "X-Baby": key, "Content-Type": data instanceof Blob ? "application/zip" : "application/json", ...headers },
       body: data instanceof Blob ? data : JSON.stringify(data),
-      signal: ["backup", "restore", "reset", "remove", "gguf-import"].includes(path) ? undefined
-        : AbortSignal.timeout(path === "export" ? 120000 : path === "model-select" ? 20000 : 15000),
+      signal: ["backup", "restore", "reset", "remove", "model-import"].includes(path) ? undefined
+        : AbortSignal.timeout(path === "export" ? 120000 : path === "model-delete" ? 45000 : path === "model-select" ? 25000 : 15000),
     });
   } catch {
     throw new Error("응답을 받지 못했어요. Baby 실행 창이 열려 있는지 확인해 주세요.");
@@ -213,12 +214,12 @@ $("thread").onscroll = () => {
   if (following) $("latest").hidden = true;
 };
 let checkingModels = false;
-let importingGGUF = false;
+let importingModel = false;
 function controls() {
   const active = connected && current?.phase === "running" && !busy;
   $("send").disabled = !active || !$("message").value.trim();
   setText("send", pendingSend && busy ? "보내는 중" : "보내기");
-  $("start").disabled = !connected || busy;
+  $("start").disabled = !connected || busy || checkingModels || !!current?.installing;
   $("quit").disabled = !connected || busy || ["closed", "closing"].includes(current?.phase);
   $("stopStep").disabled = $("cancel").disabled = !active || current?.cancel;
   $("message").readOnly = current?.phase !== "running";
@@ -267,7 +268,7 @@ function render(data) {
   if (!$("unsent").hidden && !$("unsent").lastElementChild.childElementCount)
     $("unsent").lastElementChild.replaceChildren(value(pending));
   const modelNotes = [data.install_note];
-  if (importingGGUF && !$("modelDialog").open) modelNotes.push("GGUF 등록이 끝날 때까지 이 탭을 열어 두세요.");
+  if (importingModel && !$("modelDialog").open) modelNotes.push("모델 등록이 끝날 때까지 이 탭을 열어 두세요.");
   if (data.model_pending && !data.installing && ["ready", "loading", "running"].includes(phase)) {
     const when = phase === "running" ? "다음 작업 전에 적용" : "시작할 때 적용";
     modelNotes.push(when + " · " + modelSummary(data.model_choices));
@@ -301,7 +302,7 @@ function renderLifecycle(data) {
   const live = phase === "running";
   $("remote").hidden = !data.remote;
   if (data.remote)
-    setText("remote", "추론 설정에 따라 대화·기억·화면 요약이 " + data.remote + " 서버로 전송돼요.");
+    setText("remote", "추론 설정에 따라 대화·기억·화면 요약·대화창 상태가 " + data.remote + " 서버로 전송돼요.");
   $("setup").hidden = phase !== "ready";
   $("cleanup").hidden = phase !== "ready";
   if (phase !== "ready" && revision) clearPreview();
@@ -349,16 +350,19 @@ function renderLifecycle(data) {
 function renderProgress(data) {
   const { phase, activity, pending } = data;
   const live = phase === "running";
-  const call = live && data.reasoning;
+  const trace = $("turn-" + data.turn);
+  // 판단이 끝난 뒤 저장하는 동안에는 이전 작업의 중단 버튼을 남기지 않는다.
+  const active = live && activity && !trace?.querySelector(".outcome");
+  const call = active && data.reasoning;
   const running = call ? `추론 ${call.index} 진행 중` : "";
   const progress = data.cancel ? "진행 중인 단계가 끝나면 멈춰요" : running || activities[activity];
-  setText("activity", live ? progress || "" : "");
-  $("liveTrace").hidden = !live || !(call || (activity && $("turn-" + data.turn)));
+  setText("activity", active ? progress || "" : "");
+  $("liveTrace").hidden = !active || !(call || trace);
   $("liveStep").hidden = !call;
-  $("latestStep").hidden = !call || !$("turn-" + data.turn)?.querySelector(".inference");
-  setText("stepTime", call ? `${running} · ${call.seconds}초` : "");
+  $("latestStep").hidden = !call || !trace?.querySelector(".inference");
+  setText("stepTime", call ? `작업 ${data.turn} · ${running} · ${call.seconds}초` : "");
   setText("stopStep", data.cancel ? "중단 요청됨" : "작업 중단");
-  $("cancel").hidden = !live || !activity;
+  $("cancel").hidden = !active;
   $("cancel").title = "지금 단계가 끝나면 이 작업을 멈춰요. 이미 저장한 내용은 그대로 남아요.";
   const commands = {
     "/모델 확인": "설치 모델 확인",
@@ -379,12 +383,25 @@ function renderProgress(data) {
       : "대기 중인 메시지를 처리한 뒤 설정을 바꿀 수 있어요.",
   );
 }
+// 비활성 탭은 다른 탭의 신호를 덮지 않는다. 초안이나 키 입력은 상태 조회에 싣지 않는다.
+let typingUntil = 0;
+function chatPresence() {
+  if (current?.phase !== "running" || current.state?.settings?.CHAT_PRESENCE_IN_PROMPT === 0
+      || document.hidden || !document.hasFocus() || !$("message").getClientRects().length
+      || document.querySelector("dialog[open]")) {
+    typingUntil = 0;
+    return;
+  }
+  return document.activeElement === $("message") && performance.now() < typingUntil ? "typing" : "focused";
+}
 let polling = false;
 async function poll() {
   if (polling || current?.phase === "closed") return;
   polling = true;
   try {
-    const data = await api("state", { since, version: current?.version ?? -1, request_id: pendingSend?.id });
+    const data = await api("state", {
+      since, version: current?.version ?? -1, request_id: pendingSend?.id, presence: chatPresence(),
+    });
     connected = true;
     try {
       render(data);
@@ -422,6 +439,7 @@ async function act(action, extra = {}) {
   controls();
   let id = crypto.randomUUID();
   if (extra.typed) {
+    typingUntil = 0;
     if (pendingSend?.text === extra.text) id = pendingSend.id;
     pendingSend = { id, text: extra.text };
     saveDraft();
@@ -446,7 +464,7 @@ $("start").onclick = () => act("start", {
 });
 $("quit").onclick = () => {
   let note = "Baby를 계속 실행하려면 이 탭만 닫으세요.";
-  if (importingGGUF) note = "종료하거나 이 탭을 닫으면 GGUF 등록이 중단될 수 있어요.";
+  if (importingModel) note = "종료하거나 이 탭을 닫으면 모델 등록이 중단될 수 있어요.";
   else if (current?.installing) note = "종료하면 진행 중인 모델 설치가 중단될 수 있어요.";
   else if (current?.phase === "failed") note = "필요한 오류 내용과 대화를 복사했는지 확인해 주세요.";
   dialog(
@@ -517,7 +535,13 @@ try {
 } catch {
   /* 탭 저장을 사용할 수 없는 경우 빈 입력으로 시작한다. */
 }
+function noteTyping() {
+  typingUntil = performance.now() + 3000;
+}
+$("message").addEventListener("compositionupdate", noteTyping);
+$("message").onblur = () => { typingUntil = 0; };
 $("message").oninput = () => {
+  noteTyping();
   if (pendingSend) pendingSend.edited = true;
   saveDraft();
   resize();

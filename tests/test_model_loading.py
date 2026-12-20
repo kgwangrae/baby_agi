@@ -44,7 +44,6 @@ class ModelLoadingTests(unittest.TestCase):
             "sentence_transformers": self.sentence_transformers,
         }))
         self.enterContext(patch.dict(os.environ))
-        self.enterContext(patch.object(config, "USE_LOCAL_MODEL_CACHE_ONLY", True))
         self.enterContext(patch.object(config, "EMBEDDING_MODEL_REVISION", None))
         self.enterContext(patch.object(config, "VLM_MODEL_REVISION", None))
         self.enterContext(patch.dict(os.environ, {"SENTENCE_TRANSFORMERS_HOME": str(self.cache_dir)}))
@@ -66,7 +65,7 @@ class ModelLoadingTests(unittest.TestCase):
         encoder = model_loading.load_embedding_model()
         self.assertIs(encoder, self.constructor.return_value)
         self.constructor.assert_called_once_with(
-            config.EMBEDDING_MODEL_NAME, local_files_only=True, revision=self.revision,
+            model_loading.EMBEDDING_MODEL_NAME, local_files_only=True, revision=self.revision,
         )
 
     def test_missing_manifest_stops_before_a_fallback_model_can_be_created(self) -> None:
@@ -75,7 +74,7 @@ class ModelLoadingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "python prepare_models.py embedding") as raised:
             model_loading.load_embedding_model()
         self.assertIs(raised.exception.__cause__, error)
-        self.assertIn(config.EMBEDDING_MODEL_NAME, str(raised.exception))
+        self.assertIn(model_loading.EMBEDDING_MODEL_NAME, str(raised.exception))
         self.constructor.assert_not_called()
 
     def test_missing_weights_also_report_the_preparation_command(self) -> None:
@@ -95,7 +94,7 @@ class ModelLoadingTests(unittest.TestCase):
 
     def test_local_model_paths_do_not_contact_the_hub(self) -> None:
         with tempfile.TemporaryDirectory(prefix="baby-model-") as directory:
-            self.enterContext(patch.object(config, "EMBEDDING_MODEL_NAME", directory))
+            self.enterContext(patch.object(model_loading, "EMBEDDING_MODEL_NAME", directory))
             with self.assertRaisesRegex(FileNotFoundError, "modules.json"):
                 model_loading.load_embedding_model()
             self.constructor.assert_not_called()
@@ -107,17 +106,17 @@ class ModelLoadingTests(unittest.TestCase):
             self.hub.snapshot_download.assert_not_called()
 
     def test_vision_resolves_a_local_snapshot_with_the_offline_policy(self) -> None:
-        result = model_loading.resolve_visual_model_path(config.VLM_MODEL_PATH)
+        result = model_loading.resolve_visual_model_path(model_loading.VLM_MODEL_PATH)
         self.assertEqual(result, str(self.snapshot))
         kwargs = self.hub.snapshot_download.call_args.kwargs
-        self.assertEqual(kwargs["repo_id"], config.VLM_MODEL_PATH)
+        self.assertEqual(kwargs["repo_id"], model_loading.VLM_MODEL_PATH)
         self.assertTrue(kwargs["local_files_only"])
         self.assertIn("*.safetensors", kwargs["allow_patterns"])
         self.assertNotIn("*.onnx", kwargs["allow_patterns"])
         error = CacheMissError("missing model shard")
         self.hub.snapshot_download.side_effect = error
         with self.assertRaisesRegex(RuntimeError, "python prepare_models.py vision") as raised:
-            model_loading.resolve_visual_model_path(config.VLM_MODEL_PATH)
+            model_loading.resolve_visual_model_path(model_loading.VLM_MODEL_PATH)
         self.assertIs(raised.exception.__cause__, error)
 
     def test_preparation_reuses_the_revision_and_does_not_start_baby(self) -> None:
@@ -139,14 +138,14 @@ class ModelLoadingTests(unittest.TestCase):
         self.hub.snapshot_download.assert_not_called()
 
     def test_vision_preparation_downloads_the_cached_revision_without_loading_weights(self) -> None:
-        self.cache_main(config.VLM_MODEL_PATH)
+        self.cache_main(model_loading.VLM_MODEL_PATH)
         self.snapshot.mkdir(parents=True)
         (self.snapshot / "config.json").write_text("{}", encoding="utf-8")
         (self.snapshot / "model.safetensors").touch()
         with contextlib.redirect_stdout(io.StringIO()):
             prepare_models.main(["vision"])
         kwargs = self.hub.snapshot_download.call_args.kwargs
-        self.assertEqual(kwargs["repo_id"], config.VLM_MODEL_PATH)
+        self.assertEqual(kwargs["repo_id"], model_loading.VLM_MODEL_PATH)
         self.assertEqual(kwargs["revision"], self.revision)
         self.assertFalse(kwargs["local_files_only"])
         self.constructor.assert_not_called()
@@ -173,14 +172,14 @@ class ModelLoadingTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             prepare_models.main(["all"])
             model_loading.load_embedding_model()
-            model_loading.resolve_visual_model_path(config.VLM_MODEL_PATH)
+            model_loading.resolve_visual_model_path(model_loading.VLM_MODEL_PATH)
         for call in self.hub.hf_hub_download.call_args_list + self.hub.snapshot_download.call_args_list:
             self.assertEqual(call.kwargs["revision"], self.revision)
 
     def test_local_vision_requires_configuration_and_all_declared_weight_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="baby-vision-") as directory:
             model_path = Path(directory)
-            self.enterContext(patch.object(config, "VLM_MODEL_PATH", directory))
+            self.enterContext(patch.object(model_loading, "VLM_MODEL_PATH", directory))
             for missing in ("config.json or params.json", "safetensors weight files"):
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output), self.assertRaisesRegex(FileNotFoundError, missing):

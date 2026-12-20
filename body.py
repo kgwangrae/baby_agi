@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from experiment import DEFAULTS
@@ -22,9 +22,6 @@ class BodyState:
     SLEEP_RECOVERY_HALF_LIFE = DEFAULTS["SLEEP_RECOVERY_HALF_LIFE"]
     AWAKE_RECOVERY_HALF_LIFE = 3600.0
     AROUSAL_RECOVERY_HALF_LIFE = 180.0
-    SOCIAL_NEED_HALF_LIFE = DEFAULTS["SOCIAL_NEED_HALF_LIFE"]
-    SOCIAL_RELIEF_FRACTION = DEFAULTS["SOCIAL_RELIEF_FRACTION"]
-    SOCIAL_NEED_IN_PROMPT = DEFAULTS["SOCIAL_NEED_IN_PROMPT"]
 
     # 기억 종류별 저장 부담. 사실/위협/놀람은 더 오래 붙잡히므로 저장 흔적도 조금 더 무겁게 봅니다.
     KIND_WRITE_FATIGUE_BONUS = {
@@ -55,9 +52,6 @@ class BodyState:
     sleep_source: str = ""
     sleep_fatigue_floor: float = 0.0
     sleep_pressure_momentum: float = 0.0
-    social_need: float = 0.0
-    # 실행 중에만 유효한 시계입니다. 재시작 전 공백은 교류를 기다린 시간에 넣지 않습니다.
-    _social_updated_at: float | None = field(default=None, init=False, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "BodyState":
@@ -69,7 +63,6 @@ class BodyState:
             arousal=cls._clamp(cls.coerce_float(data.get("arousal", 0.0)), 0.0, 1.0),
             fatigue=fatigue,
             fatigue_delta=cls._clamp(cls.coerce_float(data.get("fatigue_delta", 0.0)), -1.0, 1.0),
-            social_need=cls._clamp(data.get("social_need", 0.0), 0.0, 1.0),
             asleep=cls.coerce_bool(data.get("asleep", False)),
             sleep_source=str(data.get("sleep_source", "") or ""),
             sleep_fatigue_floor=cls._clamp(cls.coerce_float(data.get("sleep_fatigue_floor", fatigue)), 0.0, 1.0),
@@ -84,7 +77,6 @@ class BodyState:
             "arousal": round(self.arousal, 4),
             "fatigue": round(self.fatigue, 4),
             "fatigue_delta": round(self.fatigue_delta, 4),
-            "social_need": self.social_need,
             "arousal_barrier": round(self.arousal_barrier, 4),
             "sleep_pressure": round(self.sleep_pressure, 4),
             "thought_readiness": round(self.thought_readiness, 4),
@@ -98,7 +90,6 @@ class BodyState:
         return {
             "body_arousal": round(self.arousal, 4),
             "body_fatigue": round(self.fatigue, 4),
-            "body_social_need": round(self.social_need, 4),
             "body_sleep_pressure": round(self.sleep_pressure, 4),
             "body_asleep": self.asleep,
         }
@@ -132,20 +123,6 @@ class BodyState:
     def on_reasoning_call(self) -> None:
         """Charge each actual model attempt once, including dreams and failed calls."""
         self._add_fatigue(self.REASONING_FATIGUE_COST)
-
-    def update_social_need(self, now: float) -> None:
-        """깨어 있는 동안 쉬거나 일한 시간만큼 교류 필요도를 1에 가깝게 높입니다."""
-        previous = self._social_updated_at
-        self._social_updated_at = now
-        if previous is None or self.asleep or now <= previous:
-            return
-        # 남은 여유가 반감기마다 절반이 됩니다. 같은 시간을 여러 번 나눠도 결과가 같습니다.
-        remaining = 2.0 ** (-(now - previous) / self.SOCIAL_NEED_HALF_LIFE)
-        self.social_need = 1.0 - (1.0 - self.social_need) * remaining
-
-    def on_conversation(self) -> None:
-        """실제로 말을 주고받은 한 차례를 교류 한 번으로 봅니다. 답변 길이와 기분은 무관합니다."""
-        self.social_need *= 1.0 - self.SOCIAL_RELIEF_FRACTION
 
     def recover(self, rest_seconds: float) -> None:
         """Recover over an idle interval supplied by the runtime, in seconds."""
@@ -261,22 +238,18 @@ class BodyState:
             return False
         return self.sleep_pressure_momentum < self.SLEEP_PRESSURE_SWITCH_POINT
 
-    def to_prompt_context(self, *, include_social_need: bool = True) -> str:
+    def to_prompt_context(self) -> str:
         sleep_state = "awake"
         if self.asleep:
             sleep_state = (
                 "sleeping (manual, tools paused until /wake)" if self.sleep_source == "manual"
                 else "sleeping (automatic)"
             )
-        social = ""
-        if include_social_need and self.SOCIAL_NEED_IN_PROMPT:
-            social = f"Social need (0–1): {self.social_need:.3f}; "
         return (
             f"Arousal: {self.arousal:.2f} ({self._level_text(self.arousal)}); "
             f"Fatigue: {self.fatigue:.2f} ({self._level_text(self.fatigue)}); "
             f"Sleep pressure: {self.sleep_pressure:+.2f}; "
             f"Thought readiness: {self.thought_readiness:.2f}; "
-            f"{social}"
             f"State: {sleep_state}"
         )
 
